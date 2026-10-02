@@ -9,6 +9,8 @@ import { getExecutionBlocker } from "./execution-blocker.js";
 import { heartbeatService } from "./heartbeat.js";
 
 const support = await getEmbeddedPostgresTestSupport();
+const parseObjectForTest = (value: unknown) =>
+  (value && typeof value === "object" ? value : {}) as Record<string, unknown>;
 
 // Agent A hands its issue to agent B from inside its own run. The reassignment
 // cancels A's run, and B's assignment wake arrives while A's environment lease
@@ -179,6 +181,26 @@ const support = await getEmbeddedPostgresTestSupport();
     await heartbeatService(db).readmitLeaseBlockedHandoffs(
       { id: unrelatedRunId, companyId: f.companyId, agentId: f.otherId }, f.issueId);
     expect(await issueRuns(f)).toHaveLength(0);
+  });
+
+  it("leaves a receipt whose original wake it cannot rebuild", async () => {
+    // A stage handoff's reason is not recoverable from a payload-only receipt.
+    const f = await seed();
+    const stageWake = handoffWake(f);
+    await heartbeatService(db).wakeup(f.ownerId, {
+      ...stageWake, reason: "execution_review_requested",
+      payload: { ...stageWake.payload, executionStage: { wakeRole: "reviewer" } },
+      contextSnapshot: { ...stageWake.contextSnapshot, source: "issue.execution_stage" },
+    });
+    const receipt = await receiptFor(f);
+    await releaseLease(f);
+    await heartbeatService(db).readmitLeaseBlockedHandoffs(outgoingRun(f), f.issueId);
+    const stored = parseObjectForTest(receipt.payload)._paperclipWakeContext;
+    // This build keeps only the payload on the receipt (#14775 added the context later).
+    expect(stored).toBeUndefined();
+    expect(await issueRuns(f)).toHaveLength(0);
+    const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id));
+    expect((kept!.payload as { executionWait?: { readmittedAt?: string } }).executionWait?.readmittedAt).toBeUndefined();
   });
 
   it("never promotes the stopped agent's own wake", async () => {
