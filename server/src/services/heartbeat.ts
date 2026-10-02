@@ -566,6 +566,34 @@ import { computeTaskDrain, applyTaskDrain, startTaskDrain, stopTaskDrain, readTa
 const execFile = promisify(execFileCallback);
 /** Open statuses admission accepts for a handoff re-admitted after lease cleanup. */
 const LEASE_HANDOFF_READMIT_STATUSES = ["todo", "in_progress", "in_review", "blocked"] as const;
+
+/**
+ * The wake context to re-admit a lease-blocked handoff with, or null to leave it.
+ * Builds since #14775 store the server-derived context on every request. Older
+ * receipts kept only the payload, and the skipped receipt's reason replaced the
+ * original one, so rebuild the context only for the unambiguous shape: a plain
+ * reassignment from the issue update route (no comment, no execution stage).
+ */
+function leaseHandoffWakeContext(
+  receipt: { source: string; payload: unknown },
+  issueId: string,
+): Record<string, unknown> | null {
+  const payload = parseObject(receipt.payload);
+  const stored = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+  if (readNonEmptyString(stored.wakeReason)) return stored;
+  if (receipt.source !== "assignment" || payload.mutation !== "update" ||
+      payload.executionStage != null || payload.commentId != null ||
+      payload.issueId !== issueId) return null;
+  const interruptedRunId = readNonEmptyString(payload.interruptedRunId);
+  if (!interruptedRunId) return null;
+  return {
+    issueId,
+    source: "issue.update",
+    wakeReason: "issue_assigned",
+    ...(payload.resumeIntent === true ? { resumeIntent: true, followUpRequested: true } : {}),
+    interruptedRunId,
+  };
+}
 const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = [
   "failed",
   "cancelled",
@@ -1415,8 +1443,8 @@ export function heartbeatService(
       )).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
       const receipt = receipts[0];
       if (!receipt) return [];
-      const context = parseObject(parseObject(receipt.payload)[DEFERRED_WAKE_CONTEXT_KEY]);
-      if (!readNonEmptyString(context.wakeReason)) return [];
+      const context = leaseHandoffWakeContext(receipt, issueId);
+      if (!context) return [];
       // A stage handoff must still wait on the same stage and participant.
       const stage = parseObject(parseObject(receipt.payload).executionStage);
       if (readNonEmptyString(stage.stageId)) {
