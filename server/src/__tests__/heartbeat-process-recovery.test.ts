@@ -10728,6 +10728,162 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(recoveryActivityEvent).toBeTruthy();
   });
 
+  // MER-255 / paperclipai/paperclip#14822: a review participant that ends its
+  // run behind a pending human decision is waiting, not stalled.
+  async function seedPendingWakeInteraction(input: {
+    companyId: string;
+    issueId: string;
+    runId: string;
+    status?: "pending" | "accepted";
+    continuationPolicy?: "wake_assignee" | "wake_assignee_on_accept" | "none";
+  }) {
+    await db.insert(issueThreadInteractions).values({
+      id: randomUUID(),
+      companyId: input.companyId,
+      issueId: input.issueId,
+      kind: "request_confirmation",
+      status: input.status ?? "pending",
+      continuationPolicy: input.continuationPolicy ?? "wake_assignee",
+      sourceRunId: input.runId,
+      payload: { prompt: "Ship this exact head?" },
+    });
+  }
+
+  async function expectReviewWaitLeftInReview(input: {
+    agentId: string;
+    issueId: string;
+    sourceRunId: string;
+  }) {
+    const finished = await waitForValue(async () => {
+      const row = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, input.sourceRunId))
+        .then((rows) => rows[0] ?? null);
+      return row && row.status !== "queued" && row.status !== "running"
+        ? row
+        : null;
+    }, 8_000);
+    expect(finished?.status).toBe("succeeded");
+    // The release decision runs in the same transaction that clears the
+    // source run's execution lock, so once the lock has moved, any recovery
+    // retry it queued is already committed.
+    const released = await waitForValue(async () => {
+      const row = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, input.issueId))
+        .then((rows) => rows[0] ?? null);
+      return row && row.executionRunId !== input.sourceRunId ? row : null;
+    }, 8_000);
+    expect(released).toBeTruthy();
+    await waitForHeartbeatIdle(db);
+
+    const retries = (
+      await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.agentId, input.agentId))
+    ).filter(
+      (row) =>
+        row.id !== input.sourceRunId &&
+        (row.contextSnapshot as Record<string, unknown> | null)
+          ?.retryReason === "execution_review_participant_recovery",
+    );
+    expect(retries).toHaveLength(0);
+
+    const issue = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, input.issueId))
+      .then((rows) => rows[0] ?? null);
+    expect(issue?.status).toBe("in_review");
+
+    const actions = await db
+      .select()
+      .from(issueRecoveryActions)
+      .where(eq(issueRecoveryActions.sourceIssueId, input.issueId));
+    expect(actions).toHaveLength(0);
+  }
+
+  for (const continuationPolicy of [
+    "wake_assignee",
+    "wake_assignee_on_accept",
+  ] as const) {
+    it(`leaves a review participant waiting on a pending ${continuationPolicy} interaction in review without a recovery retry`, async () => {
+      const { companyId, agentId, issueId, runId } =
+        await seedInReviewParticipantRunFixture();
+      await seedPendingWakeInteraction({
+        companyId,
+        issueId,
+        runId,
+        continuationPolicy,
+      });
+
+      await heartbeatService(db).resumeQueuedRuns();
+      await expectReviewWaitLeftInReview({
+        agentId,
+        issueId,
+        sourceRunId: runId,
+      });
+    });
+  }
+
+  it("does not block when a review-participant recovery retry ends behind a pending wake interaction", async () => {
+    const { companyId, agentId, issueId, runId } =
+      await seedInReviewParticipantRunFixture({
+        wakeReason: "execution_review_participant_recovery",
+        retryReason: "execution_review_participant_recovery",
+      });
+    await seedPendingWakeInteraction({ companyId, issueId, runId });
+
+    await heartbeatService(db).resumeQueuedRuns();
+    await expectReviewWaitLeftInReview({
+      agentId,
+      issueId,
+      sourceRunId: runId,
+    });
+  });
+
+  for (const card of [
+    { status: "accepted", continuationPolicy: "wake_assignee" },
+    { status: "pending", continuationPolicy: "none" },
+  ] as const) {
+    it(`still retries then blocks a review participant whose only card is ${card.status}/${card.continuationPolicy}`, async () => {
+      const { companyId, agentId, issueId, runId } =
+        await seedInReviewParticipantRunFixture();
+      await seedPendingWakeInteraction({ companyId, issueId, runId, ...card });
+
+      await heartbeatService(db).resumeQueuedRuns();
+      const reviewRecoveryRun = await waitForValue(async () => {
+        const runs = await db
+          .select()
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.agentId, agentId));
+        return (
+          runs.find(
+            (row) =>
+              (row.contextSnapshot as Record<string, unknown> | null)
+                ?.retryReason === "execution_review_participant_recovery" &&
+              row.status !== "queued" &&
+              row.status !== "running",
+          ) ?? null
+        );
+      }, 8_000);
+      expect(reviewRecoveryRun).toMatchObject({ retryOfRunId: runId });
+
+      const sourceIssue = await waitForValue(async () => {
+        const row = await db
+          .select()
+          .from(issues)
+          .where(eq(issues.id, issueId))
+          .then((rows) => rows[0] ?? null);
+        return row?.status === "blocked" ? row : null;
+      }, 8_000);
+      expect(sourceIssue?.status).toBe("blocked");
+    });
+  }
+
   it("blocks failed execution-review recovery under the reviewer when the source assignee differs", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId, stageId } =
       await seedInReviewParticipantRunFixture({
