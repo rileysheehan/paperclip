@@ -27788,7 +27788,10 @@ export function heartbeatService(
                   companyId: agent.companyId, agentId, source, triggerDetail,
                   reason: "execution_reconciliation_required",
                   error: executionBlocker.nextAction,
-                  payload,
+                  // Keep the wake's own context on the receipt (as upstream #14775 does for every request), so the
+                  // lease re-admission can rebuild a review-stage handoff too: MER-244 sat 8 h 20 m because a
+                  // payload-only stage receipt could not be rebuilt.
+                  payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } },
                   requestedByActorType: opts.requestedByActorType ?? null,
                   requestedByActorId: opts.requestedByActorId ?? null,
                   idempotencyKey: opts.idempotencyKey ?? null,
