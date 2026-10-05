@@ -630,16 +630,23 @@ async function runReleaseRecoveryTail(
         })
       : false;
 
-  const hasPendingWakeInteraction = reviewParticipantApplies
-    ? await transaction.hasPendingWakeInteraction({
-        companyId: issue.companyId,
-        issueId: issue.id,
-      })
-    : false;
-
   const hasExplicitBlockerPath =
     immediateApplies && !reviewParticipantApplies
       ? await transaction.hasExplicitBlockerPath({
+          companyId: issue.companyId,
+          issueId: issue.id,
+        })
+      : false;
+
+  // A review participant that ended its run behind a pending human decision
+  // (a card whose answer wakes the assignee) is waiting, not stalled. Only
+  // the review branch consumes this fact, and only while the participant is
+  // also the issue's assignee: a card's wake_assignee continuation reaches the
+  // assignee, so a card on an issue assigned to someone else never resumes
+  // this reviewer and must not suppress its recovery.
+  const hasPendingWakeInteraction =
+    reviewParticipantApplies && issue.assigneeAgentId === run.agentId
+      ? await transaction.hasPendingWakeInteraction({
           companyId: issue.companyId,
           issueId: issue.id,
         })

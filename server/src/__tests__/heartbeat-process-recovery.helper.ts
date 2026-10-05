@@ -12150,6 +12150,178 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     });
   }
 
+  async function insertExecutorAgent(companyId: string) {
+    const executorId = randomUUID();
+    await db.insert(agents).values({
+      id: executorId,
+      companyId,
+      name: "Executor",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    return executorId;
+  }
+
+  // Vasco's MER-256 counterexample: a card's wake_assignee continuation wakes
+  // the issue's assignee, so a card on an issue assigned to another agent
+  // never resumes this reviewer and must not suppress its recovery.
+  it("still retries a review participant when the pending wake card's assignee is another agent", async () => {
+    const { companyId, agentId, issueId, runId } =
+      await seedInReviewParticipantRunFixture();
+    const executorId = await insertExecutorAgent(companyId);
+    await db
+      .update(issues)
+      .set({ assigneeAgentId: executorId })
+      .where(eq(issues.id, issueId));
+    await db.insert(issueThreadInteractions).values({
+      id: randomUUID(),
+      companyId,
+      issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      createdByUserId: "responsible-user",
+      payload: { prompt: "An unrelated executor decision" },
+    });
+
+    await heartbeatService(db).resumeQueuedRuns();
+    const reviewRecoveryRun = await waitForValue(async () => {
+      const runs = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.agentId, agentId));
+      return (
+        runs.find(
+          (row) =>
+            (row.contextSnapshot as Record<string, unknown> | null)
+              ?.retryReason === "execution_review_participant_recovery",
+        ) ?? null
+      );
+    }, 8_000);
+    expect(reviewRecoveryRun).toMatchObject({ retryOfRunId: runId });
+  });
+
+  // The wait is only valid if answering the card resumes the reviewer. Accept
+  // the card through the real interaction service, wake the assignee with
+  // the acceptance route's own wake shape, and require a reviewer run.
+  for (const creator of ["reviewer", "inherited_executor"] as const) {
+    it(`resumes the released reviewer when its pending card (${creator}) is accepted`, async () => {
+      const { companyId, agentId, issueId, runId } =
+        await seedInReviewParticipantRunFixture();
+      let cardRunId: string = runId;
+      let cardAgentId: string = agentId;
+      if (creator === "inherited_executor") {
+        cardAgentId = await insertExecutorAgent(companyId);
+        cardRunId = randomUUID();
+        await db.insert(heartbeatRuns).values({
+          id: cardRunId,
+          companyId,
+          agentId: cardAgentId,
+          invocationSource: "automation",
+          triggerDetail: "system",
+          status: "succeeded",
+          contextSnapshot: { issueId },
+          startedAt: new Date(),
+          finishedAt: new Date(),
+        });
+      }
+      const interactionId = randomUUID();
+      await db.insert(issueThreadInteractions).values({
+        id: interactionId,
+        companyId,
+        issueId,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        createdByAgentId: cardAgentId,
+        sourceRunId: cardRunId,
+        payload: { version: 1, prompt: "Ship this exact head?" },
+      });
+
+      const heartbeat = heartbeatService(db);
+      await heartbeat.resumeQueuedRuns();
+      await expectReviewWaitLeftInReview({
+        agentId,
+        issueId,
+        sourceRunId: runId,
+      });
+
+      const { issueThreadInteractionService } = await import(
+        "../services/issue-thread-interactions.js"
+      );
+      const resolved = await issueThreadInteractionService(db).acceptInteraction(
+        { id: issueId, companyId, projectId: null, goalId: null, status: "in_review" },
+        interactionId,
+        {},
+        { userId: "responsible-user" },
+      );
+      expect(resolved.interaction.status).toBe("accepted");
+      const afterAccept = await db
+        .select()
+        .from(issues)
+        .where(eq(issues.id, issueId))
+        .then((rows) => rows[0]!);
+      expect(afterAccept.assigneeAgentId).toBe(agentId);
+
+      const acceptedAt = new Date();
+      const wake = await heartbeat.wakeup(afterAccept.assigneeAgentId!, {
+        source: "automation",
+        triggerDetail: "system",
+        reason: "issue_commented",
+        payload: {
+          issueId,
+          interactionId,
+          interactionKind: "request_confirmation",
+          interactionStatus: "accepted",
+          sourceCommentId: null,
+          sourceRunId: cardRunId,
+          mutation: "interaction",
+        },
+        idempotencyKey: `interaction:${interactionId}:accepted`,
+        allowRunCoalescing: true,
+        requestedByActorType: "user",
+        requestedByActorId: "responsible-user",
+        contextSnapshot: {
+          issueId,
+          taskId: issueId,
+          interactionId,
+          interactionKind: "request_confirmation",
+          interactionStatus: "accepted",
+          sourceCommentId: null,
+          sourceRunId: cardRunId,
+          wakeReason: "issue_commented",
+          source: "issue.interaction.accept",
+        },
+      });
+      expect(wake).toBeTruthy();
+      await waitForRunToSettle(heartbeat, wake!.id);
+      await waitForHeartbeatIdle(db);
+
+      const resumed = await db
+        .select()
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.agentId, agentId))
+        .then((rows) =>
+          rows.filter(
+            (row) =>
+              row.id !== runId &&
+              row.startedAt !== null &&
+              row.createdAt >= acceptedAt,
+          ),
+        );
+      expect(resumed.length).toBeGreaterThan(0);
+      const actions = await db
+        .select()
+        .from(issueRecoveryActions)
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(actions).toHaveLength(0);
+    });
+  }
+
   it("blocks failed execution-review recovery under the reviewer when the source assignee differs", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId, stageId } =
       await seedInReviewParticipantRunFixture({
