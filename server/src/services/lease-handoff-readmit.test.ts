@@ -183,21 +183,63 @@ const parseObjectForTest = (value: unknown) =>
     expect(await issueRuns(f)).toHaveLength(0);
   });
 
-  it("leaves a receipt whose original wake it cannot rebuild", async () => {
-    // A stage handoff's reason is not recoverable from a payload-only receipt.
-    const f = await seed();
+  // A review-stage handoff (MER-244): the reviewer's wake carries an executionStage. Its receipt now keeps the
+  // wake's own context, so the re-admission rebuilds it exactly, while the stage still waits on that reviewer.
+  async function strandStage(f: Fixture, stageId = randomUUID()) {
+    await db.update(issues).set({ status: "in_review", executionState: {
+      status: "pending", currentStageId: stageId, currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: f.ownerId, userId: null },
+    } }).where(eq(issues.id, f.issueId));
     const stageWake = handoffWake(f);
     await heartbeatService(db).wakeup(f.ownerId, {
       ...stageWake, reason: "execution_review_requested",
-      payload: { ...stageWake.payload, executionStage: { wakeRole: "reviewer" } },
-      contextSnapshot: { ...stageWake.contextSnapshot, source: "issue.execution_stage" },
+      payload: { ...stageWake.payload, executionStage: { stageId, wakeRole: "reviewer", stageType: "review" } },
+      contextSnapshot: { ...stageWake.contextSnapshot, source: "issue.execution_stage",
+        wakeReason: "execution_review_requested" },
     });
     const receipt = await receiptFor(f);
+    expect(receipt).toMatchObject({ status: "skipped", runId: null });
+    return { receipt, stageId };
+  }
+
+  it("re-admits a review-stage handoff from the context kept on its receipt", async () => {
+    const f = await seed();
+    const { receipt } = await strandStage(f);
+    expect(parseObjectForTest(parseObjectForTest(receipt.payload)._paperclipWakeContext)).toMatchObject({
+      issueId: f.issueId, source: "issue.execution_stage", wakeReason: "execution_review_requested",
+    });
     await releaseLease(f);
     await heartbeatService(db).readmitLeaseBlockedHandoffs(outgoingRun(f), f.issueId);
-    const stored = parseObjectForTest(receipt.payload)._paperclipWakeContext;
-    // This build keeps only the payload on the receipt (#14775 added the context later).
-    expect(stored).toBeUndefined();
+    const runs = await issueRuns(f);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.contextSnapshot).toMatchObject({
+      issueId: f.issueId, source: "issue.execution_stage", wakeReason: "execution_review_requested",
+      interruptedRunId: f.outgoingRunId,
+    });
+    await heartbeatService(db).readmitLeaseBlockedHandoffs(outgoingRun(f), f.issueId);
+    expect(await issueRuns(f)).toHaveLength(1);
+  });
+
+  it("does not re-admit a stage handoff once the stage has moved on", async () => {
+    const f = await seed();
+    await strandStage(f);
+    await releaseLease(f);
+    await db.update(issues).set({ executionState: {
+      status: "pending", currentStageId: randomUUID(), currentStageType: "approval",
+      currentParticipant: { type: "user", userId: "board", agentId: null },
+    } }).where(eq(issues.id, f.issueId));
+    await heartbeatService(db).readmitLeaseBlockedHandoffs(outgoingRun(f), f.issueId);
+    expect(await issueRuns(f)).toHaveLength(0);
+  });
+
+  it("still leaves an older payload-only stage receipt it cannot rebuild", async () => {
+    // Receipts written before this change carry no context; their reason is not recoverable from the payload.
+    const f = await seed();
+    const { receipt } = await strandStage(f);
+    const { _paperclipWakeContext: _drop, ...payloadOnly } = parseObjectForTest(receipt.payload);
+    await db.update(agentWakeupRequests).set({ payload: payloadOnly }).where(eq(agentWakeupRequests.id, receipt.id));
+    await releaseLease(f);
+    await heartbeatService(db).readmitLeaseBlockedHandoffs(outgoingRun(f), f.issueId);
     expect(await issueRuns(f)).toHaveLength(0);
     const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.id));
     expect((kept!.payload as { executionWait?: { readmittedAt?: string } }).executionWait?.readmittedAt).toBeUndefined();
