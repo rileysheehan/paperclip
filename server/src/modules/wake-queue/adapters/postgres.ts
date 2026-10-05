@@ -30,6 +30,7 @@ import {
   issueComments,
   issueRecoveryActions,
   issueRelations,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
@@ -592,6 +593,29 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             eq(issues.companyId, companyId),
             notInArray(issues.status, ["done", "cancelled"]),
             isNull(issues.hiddenAt),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      return row !== null;
+    },
+
+    // Same predicate as the stranded-issue reconciler's hasPendingWakeInteraction
+    // (services/recovery/service.ts), so release recovery and reconciliation
+    // agree on what counts as a valid wait.
+    async hasPendingWakeInteraction({ companyId, issueId }) {
+      const row = await tx
+        .select({ id: issueThreadInteractions.id })
+        .from(issueThreadInteractions)
+        .where(
+          and(
+            eq(issueThreadInteractions.companyId, companyId),
+            eq(issueThreadInteractions.issueId, issueId),
+            eq(issueThreadInteractions.status, "pending"),
+            inArray(issueThreadInteractions.continuationPolicy, [
+              "wake_assignee",
+              "wake_assignee_on_accept",
+            ]),
           ),
         )
         .limit(1)

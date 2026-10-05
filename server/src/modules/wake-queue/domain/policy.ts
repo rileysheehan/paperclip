@@ -213,6 +213,13 @@ export type ReleaseRecoveryReviewParticipantFacts = {
   applies: boolean;
   /** True when the finishing run was itself a review-participant-recovery retry. */
   isExecutionReviewParticipantRecoveryRun: boolean;
+  /**
+   * True when the issue has a pending issue-thread interaction whose answer
+   * wakes the assignee (`wake_assignee` / `wake_assignee_on_accept`). The
+   * participant is waiting on a person, not stalled; the stranded-issue
+   * reconciler already skips the same wait.
+   */
+  hasPendingWakeInteraction: boolean;
 };
 
 export type ReleaseRecoveryImmediateFacts = {
@@ -384,7 +391,8 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
       facts.suppressImmediateRecovery ||
       shared.hasExistingExecutionPath ||
       shared.hasPersistedMonitor ||
-      shared.suppressedByPauseHold
+      shared.suppressedByPauseHold ||
+      reviewParticipant.hasPendingWakeInteraction
     ) {
       return { kind: "released" };
     }
