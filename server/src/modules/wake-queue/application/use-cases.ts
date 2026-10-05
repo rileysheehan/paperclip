@@ -638,6 +638,16 @@ async function runReleaseRecoveryTail(
         })
       : false;
 
+  // A review participant that ended its run behind a pending human decision
+  // (a card whose answer wakes the assignee) is waiting, not stalled. Only
+  // the review branch consumes this fact.
+  const hasPendingWakeInteraction = reviewParticipantApplies
+    ? await transaction.hasPendingWakeInteraction({
+        companyId: issue.companyId,
+        issueId: issue.id,
+      })
+    : false;
+
   const expectedRetryReason:
     "assignment_recovery" | "issue_continuation_needed" =
     issue.status === "todo"
@@ -669,6 +679,7 @@ async function runReleaseRecoveryTail(
       applies: reviewParticipantApplies,
       isExecutionReviewParticipantRecoveryRun:
         isExecutionReviewParticipantRecoveryRun(run),
+      hasPendingWakeInteraction,
     },
     immediate: {
       applies: immediateApplies,
