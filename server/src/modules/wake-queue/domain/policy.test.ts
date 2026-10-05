@@ -281,6 +281,7 @@ const baseReleaseRecoveryFacts: ReleaseRecoveryFacts = {
   reviewParticipant: {
     applies: false,
     isExecutionReviewParticipantRecoveryRun: false,
+    hasPendingWakeInteraction: false,
   },
   immediate: {
     applies: false,
@@ -432,6 +433,44 @@ describe("decideReleaseRecovery", () => {
         },
       },
       expected: { kind: "blocked", notice: "execution_review_participant" },
+    },
+    {
+      name: "released: review-participant recovery applies but the participant is waiting on a pending wake interaction",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: {
+          ...baseReleaseRecoveryFacts.reviewParticipant,
+          applies: true,
+          hasPendingWakeInteraction: true,
+        },
+      },
+      expected: { kind: "released" },
+    },
+    {
+      name: "released: a review-participant recovery retry that ends behind a pending wake interaction is not blocked",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: {
+          ...baseReleaseRecoveryFacts.reviewParticipant,
+          applies: true,
+          isExecutionReviewParticipantRecoveryRun: true,
+          hasPendingWakeInteraction: true,
+        },
+      },
+      expected: { kind: "released" },
+    },
+    {
+      name: "released: a pending wake interaction does not count unless the review-participant branch applies",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: {
+          ...baseReleaseRecoveryFacts.reviewParticipant,
+          applies: false,
+          hasPendingWakeInteraction: true,
+        },
+        immediate: { ...baseReleaseRecoveryFacts.immediate, applies: true },
+      },
+      expected: { kind: "queue_recovery" },
     },
     {
       name: "queue_review_participant_recovery: review-participant recovery applies and no suppression or block condition fires",
