@@ -15,6 +15,11 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.ts";
+import {
+  applyIssueExecutionPolicyTransition,
+  normalizeIssueExecutionPolicy,
+} from "../services/issue-execution-policy.ts";
 import { runningProcesses } from "../adapters/index.ts";
 
 // MER-309: a typed interaction addressed to an agent wakes that agent with
@@ -117,6 +122,9 @@ type Card = {
 describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () => {
   let db!: ReturnType<typeof createDb>;
   let heartbeat!: ReturnType<typeof heartbeatService>;
+  // Runs at the start of the queued-to-running claim, after the staleness gate
+  // (the seam Vasco's MER-314 probe used).
+  let claimHook: ((input: { runId: string; issueId: string; stage: string }) => Promise<void>) | undefined;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 
   const executeCallsForRun = (runId: string) =>
@@ -127,11 +135,15 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
     db = createDb(tempDb.connectionString);
     heartbeat = heartbeatService(db, {
       runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" },
+      beforeChatControlRecoveryCheck: async (input) => {
+        await claimHook?.(input);
+      },
     });
     await ensureIssueRelationsTable(db);
   }, 20_000);
 
   afterEach(async () => {
+    claimHook = undefined;
     mockAdapterExecute.mockClear();
     runningProcesses.clear();
     let idlePolls = 0;
@@ -185,6 +197,7 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
     companyId: string;
     assigneeAgentId: string;
     status?: string;
+    executionPolicy?: Record<string, unknown> | null;
     executionState?: Record<string, unknown> | null;
   }) {
     const issueId = randomUUID();
@@ -195,6 +208,7 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
       status: input.status ?? "in_review",
       priority: "medium",
       assigneeAgentId: input.assigneeAgentId,
+      executionPolicy: input.executionPolicy ?? null,
       executionState: input.executionState ?? null,
     });
     return issueId;
@@ -532,50 +546,186 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
     expect(executeCallsForRun(runId)).toBe(0);
   });
 
-  it("keeps a live review stage in control: a card to someone else does not bypass the stage participant", async () => {
+  it("serves a third agent's card during another agent's review stage without giving it the stage decision (MER-233 shape)", async () => {
     const companyId = await seedCompany();
     const workerId = await seedAgent(companyId, "Worker");
     const stageReviewerId = await seedAgent(companyId, "StageReviewer");
-    const reviewerId = await seedAgent(companyId, "Reviewer");
-    const stage = (participantAgentId: string) => ({
+    const coordinatorId = await seedAgent(companyId, "Coordinator");
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [{ type: "review", participants: [{ type: "agent", agentId: stageReviewerId }] }],
+    })!;
+    const stageId = policy.stages[0].id;
+    const executionState = {
       status: "pending",
-      currentStageId: randomUUID(),
+      currentStageId: stageId,
       currentStageIndex: 0,
       currentStageType: "review",
-      currentParticipant: { type: "agent", agentId: participantAgentId, userId: null },
+      currentParticipant: { type: "agent", agentId: stageReviewerId, userId: null },
       returnAssignee: { type: "agent", agentId: workerId, userId: null },
       reviewRequest: null,
       completedStageIds: [],
       lastDecisionId: null,
       lastDecisionOutcome: null,
-    });
+    };
     const issueId = await seedIssue({
-      companyId, assigneeAgentId: stageReviewerId, status: "in_review", executionState: stage(stageReviewerId),
+      companyId,
+      assigneeAgentId: stageReviewerId,
+      status: "in_review",
+      executionPolicy: policy as unknown as Record<string, unknown>,
+      executionState,
     });
-    const interactionId = await seedCard({ companyId, issueId, createdByAgentId: stageReviewerId, addresseeAgentId: reviewerId });
-    const refusedRunId = await seedQueuedRun({
-      companyId, agentId: reviewerId, issueId, contextSnapshot: pendingContext(issueId, interactionId),
+    // MER-233: the stage reviewer asks a third agent for routing.
+    const interactionId = await seedCard({
+      companyId, issueId, createdByAgentId: stageReviewerId, addresseeAgentId: coordinatorId,
     });
-
-    await heartbeat.resumeQueuedRuns();
-
-    expect(await settledRun(refusedRunId)).toMatchObject({
-      status: "cancelled", errorCode: "issue_review_participant_changed",
-    });
-    expect(executeCallsForRun(refusedRunId)).toBe(0);
-
-    // Control: when the addressee is the stage's own participant, it runs.
-    const ownIssueId = await seedIssue({
-      companyId, assigneeAgentId: workerId, status: "in_review", executionState: stage(reviewerId),
-    });
-    const ownCardId = await seedCard({ companyId, issueId: ownIssueId, createdByAgentId: workerId, addresseeAgentId: reviewerId });
-    const admittedRunId = await seedQueuedRun({
-      companyId, agentId: reviewerId, issueId: ownIssueId, contextSnapshot: pendingContext(ownIssueId, ownCardId),
+    const runId = await seedQueuedRun({
+      companyId, agentId: coordinatorId, issueId, contextSnapshot: pendingContext(issueId, interactionId),
     });
 
     await heartbeat.resumeQueuedRuns();
 
-    expect(await settledRun(admittedRunId)).toMatchObject({ status: "succeeded" });
-    expect(executeCallsForRun(admittedRunId)).toBe(1);
+    expect(await settledRun(runId)).toMatchObject({ status: "succeeded" });
+    expect(executeCallsForRun(runId)).toBe(1);
+    const after = await db
+      .select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status, executionState: issues.executionState })
+      .from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+    expect(after.assigneeAgentId).toBe(stageReviewerId);
+    expect(after.status).toBe("in_review");
+    expect(after.executionState).toMatchObject({ currentParticipant: { agentId: stageReviewerId } });
+
+    // Running grants no stage decision: the coordinator cannot approve or send
+    // back the stage, through the same transition every issue update uses.
+    for (const requestedStatus of ["done", "in_progress"]) {
+      expect(() => applyIssueExecutionPolicyTransition({
+        issue: {
+          status: "in_review",
+          assigneeAgentId: stageReviewerId,
+          assigneeUserId: null,
+          executionPolicy: policy,
+          executionState: executionState as never,
+        },
+        policy,
+        requestedStatus,
+        requestedAssigneePatch: {},
+        actor: { agentId: coordinatorId },
+        commentBody: "A coordinator trying to decide the review",
+      })).toThrow("Only the active reviewer or approver can advance");
+    }
+  });
+
+  it("still refuses a non-addressee third agent during a review stage", async () => {
+    const companyId = await seedCompany();
+    const workerId = await seedAgent(companyId, "Worker");
+    const stageReviewerId = await seedAgent(companyId, "StageReviewer");
+    const coordinatorId = await seedAgent(companyId, "Coordinator");
+    const bystanderId = await seedAgent(companyId, "Bystander");
+    const issueId = await seedIssue({
+      companyId,
+      assigneeAgentId: stageReviewerId,
+      status: "in_review",
+      executionState: {
+        status: "pending",
+        currentStageId: randomUUID(),
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: stageReviewerId, userId: null },
+        returnAssignee: { type: "agent", agentId: workerId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    });
+    const interactionId = await seedCard({
+      companyId, issueId, createdByAgentId: stageReviewerId, addresseeAgentId: coordinatorId,
+    });
+    const runId = await seedQueuedRun({
+      companyId, agentId: bystanderId, issueId, contextSnapshot: pendingContext(issueId, interactionId),
+    });
+
+    await heartbeat.resumeQueuedRuns();
+
+    expect(await settledRun(runId)).toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed" });
+    expect(executeCallsForRun(runId)).toBe(0);
+  });
+
+  // Vasco's MER-314 claim-gap probe, kept as written: the card is resolved
+  // after the staleness gate passed and before the run is claimed.
+  it.each([
+    { label: "accepted in an issue-first transaction", change: "accept" },
+    { label: "withdrawn through the real service", change: "withdraw" },
+    { label: "expired", change: "expire" },
+  ] as const)("does not dispatch when the card is $label between the gate and the claim", async ({ change }) => {
+    const { companyId, workerId, reviewerId, issueId } = await seedWorkerReviewerFixture();
+    const interactionId = await seedCard({ companyId, issueId, createdByAgentId: workerId, addresseeAgentId: reviewerId });
+    const runId = await seedQueuedRun({ companyId, agentId: reviewerId, issueId, contextSnapshot: pendingContext(issueId, interactionId) });
+    let injected = false;
+    claimHook = async (input) => {
+      if (input.stage !== "claim" || input.runId !== runId || injected) return;
+      injected = true;
+      if (change === "accept") {
+        await db.transaction(async (tx) => {
+          await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+          await tx.update(issueThreadInteractions)
+            .set({ status: "accepted", resolvedAt: new Date() })
+            .where(eq(issueThreadInteractions.id, interactionId));
+        });
+      } else if (change === "withdraw") {
+        await issueThreadInteractionService(db).withdrawInteraction(
+          { id: issueId, companyId }, interactionId, { reason: "MER-309 claim-window fixture" }, { agentId: workerId },
+        );
+      } else {
+        await db.update(issueThreadInteractions)
+          .set({ status: "expired", resolvedAt: new Date() })
+          .where(eq(issueThreadInteractions.id, interactionId));
+      }
+    };
+
+    await heartbeat.resumeQueuedRuns();
+
+    const settled = await settledRun(runId);
+    expect(injected).toBe(true);
+    expect(executeCallsForRun(runId)).toBe(0);
+    expect(settled.startedAt).toBeNull();
+    expect(settled).toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed" });
+  });
+
+  it("locks the card row for the claim: a held card defers the claim, and it is claimed once released", async () => {
+    const { companyId, workerId, reviewerId, issueId } = await seedWorkerReviewerFixture();
+    const interactionId = await seedCard({ companyId, issueId, createdByAgentId: workerId, addresseeAgentId: reviewerId });
+    const runId = await seedQueuedRun({ companyId, agentId: reviewerId, issueId, contextSnapshot: pendingContext(issueId, interactionId) });
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let holding!: Promise<void>;
+    const held = new Promise<void>((resolveHeld) => {
+      holding = db.transaction(async (tx) => {
+        // What a withdrawal or resolution holds while it writes the card.
+        await tx.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId)).for("update");
+        resolveHeld();
+        await released;
+      });
+    });
+    await held;
+    let claimAttempts = 0;
+    claimHook = async (input) => {
+      if (input.stage === "claim" && input.runId === runId) claimAttempts += 1;
+    };
+
+    await heartbeat.resumeQueuedRuns();
+    for (let n = 0; n < 100 && claimAttempts === 0; n += 1) await new Promise((r) => setTimeout(r, 20));
+    expect(claimAttempts).toBeGreaterThan(0);
+    // Give the attempted claim transaction time to finish (it fails fast on NOWAIT).
+    await new Promise((r) => setTimeout(r, 500));
+    const whileHeld = await db.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then((rows) => rows[0]!);
+    expect(whileHeld).toMatchObject({ status: "queued", startedAt: null });
+    expect(executeCallsForRun(runId)).toBe(0);
+
+    release();
+    await holding;
+    await heartbeat.resumeQueuedRuns();
+
+    expect(await settledRun(runId)).toMatchObject({ status: "succeeded" });
+    expect(executeCallsForRun(runId)).toBe(1);
   });
 });
