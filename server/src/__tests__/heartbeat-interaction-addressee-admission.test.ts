@@ -6,6 +6,7 @@ import {
   agentWakeupRequests,
   companies,
   createDb,
+  heartbeatRunEvents,
   heartbeatRuns,
   issueThreadInteractions,
   issues,
@@ -322,6 +323,16 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
     throw new Error(`run ${runId} did not settle`);
   }
 
+  async function admissionMarker(runId: string) {
+    const rows = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+      .where(eq(heartbeatRunEvents.runId, runId));
+    const marks = rows
+      .map((row) => (row.payload as Record<string, unknown> | null)?.addresseeAdmission)
+      .filter(Boolean);
+    expect(marks.length).toBeLessThanOrEqual(1);
+    return marks[0] ?? null;
+  }
+
   async function assigneeOf(issueId: string) {
     return db.select({ assigneeAgentId: issues.assigneeAgentId }).from(issues)
       .where(eq(issues.id, issueId)).then((rows) => rows[0]?.assigneeAgentId ?? null);
@@ -373,6 +384,8 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
     expect(settled.startedAt).not.toBeNull();
     expect(executeCallsForRun(run!.id)).toBe(1);
     expect(await assigneeOf(issueId)).toBe(workerId);
+    // The claim records, in its own transaction, that it saw the card pending.
+    expect(await admissionMarker(run!.id)).toEqual({ interactionId, cardPendingUnderLock: true });
   });
 
   it.each(["in_review", "in_progress"])(
@@ -390,8 +403,20 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
       expect(settled).toMatchObject({ status: "succeeded" });
       expect(executeCallsForRun(runId)).toBe(1);
       expect(await assigneeOf(issueId)).toBe(workerId);
+      expect(await admissionMarker(runId)).toEqual({ interactionId, cardPendingUnderLock: true });
     },
   );
+
+  it("records no addressee marker when the card's addressee already owns the issue", async () => {
+    const { companyId, workerId, issueId } = await seedWorkerReviewerFixture();
+    const interactionId = await seedCard({ companyId, issueId, createdByAgentId: workerId, addresseeAgentId: workerId });
+    const runId = await seedQueuedRun({ companyId, agentId: workerId, issueId, contextSnapshot: pendingContext(issueId, interactionId) });
+
+    await heartbeat.resumeQueuedRuns();
+
+    expect(await settledRun(runId)).toMatchObject({ status: "succeeded" });
+    expect(await admissionMarker(runId)).toBeNull();
+  });
 
   it("still cancels the obsolete 585890b8 rejection continuation after ownership moved back", async () => {
     const { companyId, workerId, reviewerId, issueId } = await seedWorkerReviewerFixture("in_progress");
@@ -688,6 +713,54 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
     expect(executeCallsForRun(runId)).toBe(0);
     expect(settled.startedAt).toBeNull();
     expect(settled).toMatchObject({ status: "cancelled", errorCode: "issue_assignee_changed" });
+  });
+
+  // Vasco's MER-316 chronology probe, kept as written: a withdrawal that
+  // captured its resolvedAt before it could commit stores a time BEFORE a valid
+  // serialized start. The claim's own event is what proves the order.
+  it("records commit-ordered evidence when a stored resolution time precedes a valid serialized claim", async () => {
+    const { companyId, workerId, reviewerId, issueId } = await seedWorkerReviewerFixture();
+    const interactionId = await seedCard({ companyId, issueId, createdByAgentId: workerId, addresseeAgentId: reviewerId });
+    const runId = await seedQueuedRun({ companyId, agentId: reviewerId, issueId, contextSnapshot: pendingContext(issueId, interactionId) });
+    let release!: () => void, arrived!: () => void;
+    const held = new Promise<void>((r) => { arrived = r; });
+    const released = new Promise<void>((r) => { release = r; });
+    const delayedDb = new Proxy(db, {
+      get(target, key) {
+        if (key === "transaction") {
+          return async (cb: any, ...args: any[]) => { arrived(); await released; return (target as any).transaction(cb, ...args); };
+        }
+        const v = Reflect.get(target, key, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    const withdrawing = issueThreadInteractionService(delayedDb as typeof db).withdrawInteraction(
+      { id: issueId, companyId }, interactionId, { reason: "timestamp probe" }, { agentId: workerId },
+    );
+    await held;
+    let observedCardAtDispatch: any = null;
+    mockAdapterExecute.mockImplementationOnce(async () => {
+      observedCardAtDispatch = await db.select({ status: issueThreadInteractions.status, resolvedAt: issueThreadInteractions.resolvedAt })
+        .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId)).then((rows) => rows[0]);
+      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Timestamp probe", provider: "test", model: "test-model" };
+    });
+    try {
+      await heartbeat.resumeQueuedRuns();
+      const settled = await settledRun(runId);
+      expect(observedCardAtDispatch).toMatchObject({ status: "pending", resolvedAt: null });
+      expect(executeCallsForRun(runId)).toBe(1);
+      release();
+      await withdrawing;
+      const card = await db.select({ status: issueThreadInteractions.status, resolvedAt: issueThreadInteractions.resolvedAt })
+        .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId)).then((rows) => rows[0]!);
+      expect(card.status).toBe("cancelled");
+      expect(card.resolvedAt!.getTime()).toBeLessThan(settled.startedAt!.getTime());
+      // The checker reads this event, not the timestamps, and calls it served.
+      expect(await admissionMarker(runId)).toEqual({ interactionId, cardPendingUnderLock: true });
+    } finally {
+      release();
+      await withdrawing.catch(() => {});
+    }
   });
 
   it("locks the card row for the claim: a held card defers the claim, and it is claimed once released", async () => {
