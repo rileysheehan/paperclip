@@ -17982,6 +17982,29 @@ export function heartbeatService(
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
+            if (claimedRun && addresseeWakeShape && issueId && !issueClaim.ownsIssue) {
+              // Commit-ordered evidence for the outcome check: this claim saw
+              // the card pending under its row lock. Stored timestamps alone
+              // cannot order a resolution against the claim, because the
+              // resolver captures resolvedAt before its own transaction. An
+              // append-only run event in the claim transaction survives the
+              // later runnerProfileJson rewrite at dispatch.
+              await appendHeartbeatRunEvent(claimDb, {
+                companyId: claimedRun.companyId,
+                runId: claimedRun.id,
+                agentId: claimedRun.agentId,
+                eventType: "lifecycle",
+                stream: "system",
+                level: "info",
+                message: "Addressee card verified pending under the claim lock",
+                payload: {
+                  addresseeAdmission: {
+                    interactionId: readNonEmptyString(context.interactionId),
+                    cardPendingUnderLock: true,
+                  },
+                },
+              });
+            }
             await bindClaimedIssueExecution(claimDb, issueClaim.ownsIssue, claimedRun);
             return claimedRun;
           });
