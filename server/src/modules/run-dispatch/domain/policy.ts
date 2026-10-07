@@ -153,10 +153,12 @@ export type QueuedRunFacts = {
    * that interaction's resolver audience for the agent. The addressee owns the
    * answer while the worker keeps the issue, so this excuses the assignee
    * check and the in-review participant check (who may RUN). It does not
-   * bypass terminal status, execution-lock or resolved-continuation gates, and
-   * it grants no stage decision: only the current participant can advance a
-   * review stage (`applyIssueExecutionPolicyTransition`), and a card's answer
-   * is checked against its own resolver audience when it is resolved.
+   * bypass terminal status, execution-lock or resolved-continuation gates. It
+   * admits a run only: it adds no write authority beyond what any agent that
+   * can already run on the issue has. Advancing a stage is checked at write
+   * time (`applyIssueExecutionPolicyTransition`) and a card's answer against
+   * its own resolver audience; who may replace an execution policy is a
+   * separate, pre-existing route permission (Mercury MER-317).
    */
   isVerifiedAddresseeInteractionWake?: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
