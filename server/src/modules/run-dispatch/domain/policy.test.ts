@@ -466,7 +466,7 @@ describe("decideQueuedRunStaleness", () => {
         .toMatchObject({ stale: true, errorCode: "issue_terminal_status" });
     });
 
-    it("keeps a live review stage's participant gate", () => {
+    it("lets a verified addressee run during another agent's review stage, but not an unverified non-owner", () => {
       const stage: ReviewParticipantFacts = {
         isInReview: true,
         hasParticipant: true,
@@ -476,12 +476,15 @@ describe("decideQueuedRunStaleness", () => {
         currentParticipant: { type: "agent", agentId: "stage-reviewer" },
       };
       expect(decideQueuedRunStaleness({ ...addresseeFacts(), issueAssigneeAgentId: "stage-reviewer", reviewParticipant: stage }, NOW))
-        .toMatchObject({ stale: true, errorCode: "issue_review_participant_changed" });
+        .toEqual({ stale: false });
+      // Another non-owner that passes ownership some other way still meets the stage gate.
       expect(decideQueuedRunStaleness({
         ...addresseeFacts(),
         issueAssigneeAgentId: "stage-reviewer",
-        reviewParticipant: { ...stage, participantAgentId: "reviewer", currentParticipant: { type: "agent", agentId: "reviewer" } },
-      }, NOW)).toEqual({ stale: false });
+        reviewParticipant: stage,
+        isVerifiedAddresseeInteractionWake: false,
+        isNonAssigneeWorkspaceBusyRetry: true,
+      }, NOW)).toMatchObject({ stale: true, errorCode: "issue_review_participant_changed" });
     });
   });
 

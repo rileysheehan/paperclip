@@ -512,6 +512,9 @@ import {
   deriveCommentId,
   allowsIssueInteractionWake,
   isResolvedInteractionContinuationWakeContext,
+  ADDRESSEE_INTERACTION_WAKE_REASON,
+  ADDRESSEE_INTERACTION_WAKE_SOURCE,
+  verifyAddresseeInteractionWake,
 } from "../modules/run-dispatch/index.js";
 import {
   createWakeQueue,
@@ -17749,6 +17752,18 @@ export function heartbeatService(
       void emitAgentTaskRun(db, queuedCommentClaim.run);
       return null;
     }
+    // MER-309: an addressee wake for a typed interaction may run while another
+    // agent owns the issue, but only while its card still needs it. Re-read
+    // the card with its row locked inside the claim transaction, so accept,
+    // reject, answer, withdraw or expiry either commits before the claim (and
+    // the run is refused) or waits until the run is already running.
+    const addresseeWakeShape =
+      !nativeReviewContext &&
+      !queuedCommentClaim &&
+      issueId !== null &&
+      readNonEmptyString(context.wakeReason) === ADDRESSEE_INTERACTION_WAKE_REASON &&
+      readNonEmptyString(context.source) === ADDRESSEE_INTERACTION_WAKE_SOURCE;
+    let addresseeClaimRefused = false;
     const claimed = queuedCommentClaim
       ? queuedCommentClaim.run
       : await withChatControlRecoveryGate(run, "claim", async (tx) => {
@@ -17766,10 +17781,61 @@ export function heartbeatService(
               agentNameKey: normalizeAgentNameKey(agent.name),
             });
           }
-          return tx.update(heartbeatRuns).set(claimValues).where(and(
-            eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
-          )).returning().then((rows) => rows[0] ?? null);
+          const claimOrdinary = (handle: Db) =>
+            handle.update(heartbeatRuns).set(claimValues).where(and(
+              eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
+            )).returning().then((rows) => rows[0] ?? null);
+          if (!addresseeWakeShape || !issueId) return claimOrdinary(tx);
+          try {
+            return await tx.transaction(async (inner) => {
+              const innerDb = inner as unknown as Db;
+              const [locked] = await innerDb
+                .select({ assigneeAgentId: issues.assigneeAgentId })
+                .from(issues)
+                .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
+                .for("update", { noWait: true })
+                .limit(1);
+              if (!locked) return null;
+              if (locked.assigneeAgentId !== run.agentId) {
+                const stillCurrent = await verifyAddresseeInteractionWake(innerDb, {
+                  companyId: run.companyId,
+                  issueId,
+                  agentId: run.agentId,
+                  contextSnapshot: context,
+                  lockInteraction: true,
+                });
+                if (!stillCurrent) {
+                  addresseeClaimRefused = true;
+                  return null;
+                }
+              }
+              return claimOrdinary(innerDb);
+            });
+          } catch (error) {
+            // Contention on the card or issue row defers the claim, exactly as
+            // the surrounding gate does for its own NOWAIT locks.
+            if (isExternalChatWaitAuthorizationContention(error)) return null;
+            throw error;
+          }
         });
+    if (!claimed && addresseeClaimRefused) {
+      // The card stopped needing this agent after the staleness gate passed.
+      // Re-run the gate now so the run is cancelled with its ordinary effects
+      // instead of waiting queued for another pass.
+      const recheck = await runDispatch.cancelStaleQueuedRun({
+        runId: run.id,
+        companyId: run.companyId,
+        expectedStatus: "queued",
+      });
+      if (recheck.outcome === "cancelled") {
+        applyRunDispatchPostCommitEffects(recheck.postCommitEffects);
+        logger.info(
+          { runId: run.id, issueId, errorCode: recheck.errorCode },
+          "claimQueuedRun: cancelled addressee wake whose card changed before claim",
+        );
+      }
+      return null;
+    }
     if (!claimed) return null;
 
     publishLiveEvent({
