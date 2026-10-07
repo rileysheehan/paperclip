@@ -1,5 +1,10 @@
 import type { Db } from "@paperclipai/db";
 import { createPostgresRunDispatchAdapter } from "./adapters/postgres.js";
+export {
+  ADDRESSEE_INTERACTION_WAKE_REASON,
+  ADDRESSEE_INTERACTION_WAKE_SOURCE,
+  verifyAddresseeInteractionWake,
+} from "./adapters/postgres.js";
 import {
   createCancelStaleQueuedRun,
   createDispatchResolvedInteractionIfCurrent,
