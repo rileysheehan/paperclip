@@ -225,9 +225,13 @@ export const ADDRESSEE_INTERACTION_WAKE_SOURCE = "issue.interaction.created";
  * - the agent is still inside the interaction's resolver audience, using the
  *   same rule the route applied before it woke anyone.
  *
- * Callers inside the staleness transaction already hold the issue row lock,
- * which interaction resolution also takes first, so this read cannot race a
- * resolution of the same card.
+ * The staleness gate reads without a card lock: its verdict is only a
+ * pre-filter. The authoritative read is the queued-to-running claim, which
+ * passes `lockInteraction` so the card row is locked (NOWAIT) inside the claim
+ * transaction. Every lifecycle write (accept, reject, answer, withdraw,
+ * expire) updates that row, so a card cannot change between this read and the
+ * run becoming `running`; withdrawal does not take the issue lock first, so
+ * the issue lock alone is not enough (Vasco, MER-314).
  */
 export async function verifyAddresseeInteractionWake(
   dbOrTx: Db,
@@ -236,6 +240,7 @@ export async function verifyAddresseeInteractionWake(
     issueId: string;
     agentId: string;
     contextSnapshot: Record<string, unknown>;
+    lockInteraction?: boolean;
   },
 ): Promise<boolean> {
   const context = input.contextSnapshot;
@@ -245,7 +250,7 @@ export async function verifyAddresseeInteractionWake(
   if (!interactionId) return false;
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   if (!uuid.test(interactionId)) return false;
-  const interaction = await dbOrTx
+  const query = dbOrTx
     .select({
       id: issueThreadInteractions.id,
       kind: issueThreadInteractions.kind,
@@ -267,8 +272,11 @@ export async function verifyAddresseeInteractionWake(
         eq(issueThreadInteractions.issueId, input.issueId),
       ),
     )
-    .limit(1)
-    .then((rows) => rows[0] ?? null);
+    .limit(1);
+  const interaction = await (input.lockInteraction
+    ? query.for("update", { noWait: true })
+    : query
+  ).then((rows) => rows[0] ?? null);
   if (!interaction) return false;
   if (interaction.status !== "pending") return false;
   if (interaction.addresseeAgentId !== input.agentId) return false;

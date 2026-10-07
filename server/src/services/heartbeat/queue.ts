@@ -198,7 +198,15 @@ import { shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { readContinuationAttempt } from "../recovery/index.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import {
+  AI_CONNECTION_POOL_WAIT_RETRY_REASON,
+  allowsDependencyBlockedWake,
+  ADDRESSEE_INTERACTION_WAKE_REASON,
+  ADDRESSEE_INTERACTION_WAKE_SOURCE,
+  extractWakeCommentIds,
+  verifyAddresseeInteractionWake,
+  wakeChatConversationsConflict,
+} from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
@@ -1866,6 +1874,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       void emitAgentTaskRun(db, queuedCommentClaim.run);
       return null;
     }
+    // MER-309: an addressee wake for a typed interaction may run while another
+    // agent owns the issue, but only while its card still needs it. Re-read
+    // the card with its row locked inside the claim transaction, so accept,
+    // reject, answer, withdraw or expiry either commits before the claim (and
+    // the run is refused) or waits until the run is already running.
+    const addresseeWakeShape =
+      !nativeReviewContext &&
+      !queuedCommentClaim &&
+      issueId !== null &&
+      readNonEmptyString(context.wakeReason) === ADDRESSEE_INTERACTION_WAKE_REASON &&
+      readNonEmptyString(context.source) === ADDRESSEE_INTERACTION_WAKE_SOURCE;
+    let addresseeClaimRefused = false;
     const claimed = queuedCommentClaim
       ? queuedCommentClaim.run
       : await withChatControlRecoveryGate(run, "claim", async (tx) => {
@@ -1891,8 +1911,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return reviewClaim;
             });
           }
-          return tx.transaction(async (claimTx) => {
-            const issueClaim = await lockIssueExecutionClaim(claimTx as unknown as Db);
+          const claimInLockedIssue = () => tx.transaction(async (claimTx) => {
+            const claimDb = claimTx as unknown as Db;
+            const issueClaim = await lockIssueExecutionClaim(claimDb);
             if (issueClaim.blocked) return null;
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
@@ -1905,14 +1926,39 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await assertNoExternalOverlap(claimTx, run.companyId, run.agentId);
               await assertAgentRunSlotFree(claimTx, run);
             });
+            if (addresseeWakeShape && issueId && !issueClaim.ownsIssue) {
+              // The issue row is locked by lockIssueExecutionClaim; the card row
+              // is locked NOWAIT here, because withdrawal writes the card
+              // without taking the issue lock.
+              const stillCurrent = await verifyAddresseeInteractionWake(claimDb, {
+                companyId: run.companyId,
+                issueId,
+                agentId: run.agentId,
+                contextSnapshot: context,
+                lockInteraction: true,
+              });
+              if (!stillCurrent) {
+                addresseeClaimRefused = true;
+                return null;
+              }
+            }
             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.status, "queued"),
             )).returning().then((rows) => rows[0] ?? null);
-            await bindClaimedIssueExecution(claimTx as unknown as Db, issueClaim.ownsIssue, claimedRun);
+            await bindClaimedIssueExecution(claimDb, issueClaim.ownsIssue, claimedRun);
             confirmRunAdmissionStillOpen(claimedRun);
             return claimedRun;
           });
+          if (!addresseeWakeShape) return claimInLockedIssue();
+          try {
+            return await claimInLockedIssue();
+          } catch (error) {
+            // Contention on the card row defers the claim, exactly as the
+            // surrounding gate does for its own NOWAIT locks.
+            if (isExternalChatWaitAuthorizationContention(error)) return null;
+            throw error;
+          }
         }).catch((error: unknown) => {
           if (error instanceof RunAdmissionClosedDuringClaim) return null;
           if (error instanceof AgentRunSlotsFull) {
@@ -1921,6 +1967,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           throw error;
         });
+    if (!claimed && addresseeClaimRefused) {
+      // The card stopped needing this agent after the staleness gate passed.
+      // Re-run the gate now so the run is cancelled with its ordinary effects
+      // instead of waiting queued for another pass.
+      const recheck = await runDispatch.cancelStaleQueuedRun({
+        runId: run.id,
+        companyId: run.companyId,
+        expectedStatus: "queued",
+      });
+      if (recheck.outcome === "cancelled") {
+        applyRunDispatchPostCommitEffects(recheck.postCommitEffects);
+        logger.info(
+          { runId: run.id, issueId, errorCode: recheck.errorCode },
+          "claimQueuedRun: cancelled addressee wake whose card changed before claim",
+        );
+      }
+      return null;
+    }
     if (!claimed) return null;
 
     publishLiveEvent({
