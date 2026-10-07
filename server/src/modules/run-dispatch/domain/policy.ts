@@ -152,8 +152,11 @@ export type QueuedRunFacts = {
    * issue, still `pending`, addressed to this run's agent, and still inside
    * that interaction's resolver audience for the agent. The addressee owns the
    * answer while the worker keeps the issue, so this excuses the assignee
-   * check only. It does not bypass terminal status, review-stage participant,
-   * execution-lock or resolved-continuation gates.
+   * check and the in-review participant check (who may RUN). It does not
+   * bypass terminal status, execution-lock or resolved-continuation gates, and
+   * it grants no stage decision: only the current participant can advance a
+   * review stage (`applyIssueExecutionPolicyTransition`), and a card's answer
+   * is checked against its own resolver audience when it is resolved.
    */
   isVerifiedAddresseeInteractionWake?: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
@@ -674,7 +677,10 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    // A verified addressee may run its card's bounded work during another
+    // agent's review stage (MER-233: routing and read-only recovery asks).
+    // Stage decisions stay with the participant at mutation time.
+    bypass: facts.wakeCommentIdPresent || facts.isVerifiedAddresseeInteractionWake === true,
   });
   if (participantOutcome === "participant_changed") {
     return {
