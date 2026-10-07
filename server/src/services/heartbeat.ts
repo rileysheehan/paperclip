@@ -17808,6 +17808,30 @@ export function heartbeatService(
                   addresseeClaimRefused = true;
                   return null;
                 }
+                // Commit-ordered evidence for the outcome check: this claim saw
+                // the card pending under its row lock. Stored timestamps alone
+                // cannot order a resolution against the claim, because the
+                // resolver captures resolvedAt before its own transaction. An
+                // append-only run event in the claim transaction survives the
+                // later runnerProfileJson rewrite at dispatch.
+                const claimedRow = await claimOrdinary(innerDb);
+                if (!claimedRow) return null;
+                await appendHeartbeatRunEvent(innerDb, {
+                  companyId: claimedRow.companyId,
+                  runId: claimedRow.id,
+                  agentId: claimedRow.agentId,
+                  eventType: "lifecycle",
+                  stream: "system",
+                  level: "info",
+                  message: "Addressee card verified pending under the claim lock",
+                  payload: {
+                    addresseeAdmission: {
+                      interactionId: readNonEmptyString(context.interactionId),
+                      cardPendingUnderLock: true,
+                    },
+                  },
+                });
+                return claimedRow;
               }
               return claimOrdinary(innerDb);
             });
