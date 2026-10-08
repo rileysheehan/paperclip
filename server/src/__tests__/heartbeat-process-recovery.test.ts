@@ -9864,6 +9864,83 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     });
   }
 
+  // MER-418 (MER-373, 2026-10-08): the stranded-issue sweep queued a review
+  // recovery in the instant between a card's answer and the answer's run, so
+  // it was deferred behind that run. The answer run asked a new question and
+  // ended; the deferred recovery was promoted anyway. Seed that exact deferred
+  // row (the live payload shape) behind the reviewer's answer run.
+  it("drops a review recovery deferred behind the reviewer's answer run when that run leaves a new pending card", async () => {
+    const { companyId, agentId, issueId, runId, stageId } =
+      await seedInReviewParticipantRunFixture({ wakeReason: "issue_commented" });
+    const olderReviewerRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: olderReviewerRunId,
+      companyId,
+      agentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "succeeded",
+      contextSnapshot: { issueId, wakeReason: "issue_commented" },
+      startedAt: new Date("2026-03-18T23:50:00.000Z"),
+      finishedAt: new Date("2026-03-18T23:55:00.000Z"),
+      createdAt: new Date("2026-03-18T23:50:00.000Z"),
+    });
+    const recoveryContext = {
+      source: "issue.execution_review_recovery",
+      taskId: issueId,
+      issueId,
+      taskKey: issueId,
+      wakeReason: "execution_review_participant_recovery",
+      wakeSource: "automation",
+      retryReason: "execution_review_participant_recovery",
+      retryOfRunId: olderReviewerRunId,
+      currentStageId: stageId,
+      currentStageType: "review",
+      wakeTriggerDetail: "system",
+    };
+    const deferredWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: deferredWakeId,
+      companyId,
+      agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_execution_deferred",
+      payload: {
+        issueId,
+        retryOfRunId: olderReviewerRunId,
+        currentStageId: stageId,
+        currentStageType: "review",
+        _paperclipWakeContext: recoveryContext,
+      },
+      status: "deferred_issue_execution",
+      requestedByActorType: "system",
+      requestedByActorId: null,
+    });
+    // The answer run asked a new question before it ended.
+    await db.insert(issueThreadInteractions).values({
+      id: randomUUID(),
+      companyId,
+      issueId,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      createdByAgentId: agentId,
+      sourceRunId: runId,
+      payload: { version: 1, questions: [{ id: "q1", prompt: "Which direction?" }] },
+    });
+
+    await heartbeatService(db).resumeQueuedRuns();
+    await expectReviewWaitLeftInReview({ agentId, issueId, sourceRunId: runId });
+    const deferred = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, deferredWakeId))
+      .then((rows) => rows[0]!);
+    expect(deferred.status).toBe("cancelled");
+    expect(deferred.runId).toBeNull();
+  });
+
   it("blocks failed execution-review recovery under the reviewer when the source assignee differs", async () => {
     const { companyId, agentId, issueId, runId, wakeupRequestId, stageId } =
       await seedInReviewParticipantRunFixture({
