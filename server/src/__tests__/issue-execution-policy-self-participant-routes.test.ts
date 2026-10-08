@@ -2,7 +2,7 @@
 import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
+import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 
 const mockIssueService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -58,7 +58,7 @@ const mockDbInsert = vi.hoisted(() => vi.fn(() => ({ values: vi.fn(async () => u
 const mockDb = vi.hoisted(() => ({
   select: mockDbSelect,
   insert: mockDbInsert,
-  transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect }) => Promise<unknown>) =>
+  transaction: vi.fn(async (callback: (tx: { select: typeof mockDbSelect; insert: typeof mockDbInsert }) => Promise<unknown>) =>
     callback({ select: mockDbSelect, insert: mockDbInsert })),
 }));
 
@@ -379,6 +379,34 @@ describe("execution stage self-participation (MER-317)", () => {
       assigneeAgentId: REVIEWER,
       executionState: { status: "pending", currentParticipant: { agentId: REVIEWER }, returnAssignee: { agentId: AUTHOR } },
     });
+  });
+
+  it("still lets the issue's creator name itself in a later stage when it submits (MER-233's live shape, unchanged)", async () => {
+    // Marin created MER-233, held it, and sent it to review with [Vasco, then Marin].
+    serve({ ...idleIssue(), status: "in_progress", assigneeAgentId: OTHER, createdByAgentId: OTHER });
+    const res = await patchAs(agentActor(OTHER), {
+      status: "in_review",
+      executionPolicy: {
+        stages: [
+          { type: "review", participants: [{ type: "agent", agentId: REVIEWER }] },
+          { type: "review", participants: [{ type: "agent", agentId: OTHER }] },
+        ],
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(mockIssueService.update.mock.calls[0]?.[1]).toMatchObject({
+      status: "in_review",
+      assigneeAgentId: REVIEWER,
+      executionState: { status: "pending", currentParticipant: { agentId: REVIEWER } },
+    });
+  });
+
+  it("refuses even the issue's creator taking over a pending stage by replacing its participant", async () => {
+    serve({ ...pendingIssue(), createdByUserId: null, createdByAgentId: OTHER });
+    const res = await patchAs(agentActor(OTHER), { executionPolicy: stagePolicy(OTHER) });
+    expect(res.status).toBe(422);
+    expect(res.body.error).toMatch(/cannot take over a pending review stage/);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
   });
 
   it("still lets a participant re-send its own unchanged stage, and the board name any agent (unchanged)", async () => {
