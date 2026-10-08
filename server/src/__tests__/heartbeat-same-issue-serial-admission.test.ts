@@ -32,6 +32,9 @@ type Gate = { entered: Promise<void>; enter: () => void; release: () => void; re
 const gates = vi.hoisted(() => new Map<string, unknown>());
 const afterRelease = vi.hoisted(() => new Map<string, () => Promise<void>>());
 const active = vi.hoisted(() => ({ now: new Map<string, number>(), max: new Map<string, number>() }));
+// Set while a test tears down: any run started from then on (a recovery or
+// continuation run the scheduler queues after the test) finishes at once.
+const teardown = vi.hoisted(() => ({ draining: false }));
 
 function gateFor(runId: string): Gate {
   let gate = gates.get(runId) as Gate | undefined;
@@ -135,6 +138,7 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
   }, 20_000);
 
   beforeEach(() => {
+    teardown.draining = false;
     mockAdapterExecute.mockImplementation(async (input: {
       runId: string;
       agent: { id: string };
@@ -146,6 +150,7 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
       active.max.set(key, Math.max(active.max.get(key) ?? 0, now));
       const gate = gateFor(input.runId);
       gate.enter();
+      if (teardown.draining) gate.release();
       try {
         await gate.released;
         await afterRelease.get(input.runId)?.();
@@ -167,6 +172,7 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
   });
 
   afterEach(async () => {
+    teardown.draining = true;
     for (const gate of gates.values()) (gate as Gate).release();
     let idlePolls = 0;
     for (let attempt = 0; attempt < 200; attempt += 1) {
@@ -612,6 +618,13 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
 
     await heartbeat.resumeQueuedRuns();
     await started(marinRunId);
+    // A claim that meets lock contention with the run just started is deferred
+    // to the next scheduler pass (live: the periodic tick). Model that tick;
+    // the fix's guard never holds another agent's run, with or without it.
+    for (let pass = 0; pass < 10 && callsFor(vascoRunId).length === 0; pass += 1) {
+      await heartbeat.resumeQueuedRuns();
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
     await started(vascoRunId);
     expect((await runRow(marinRunId)).status).toBe("running");
     expect((await runRow(vascoRunId)).status).toBe("running");
