@@ -3686,6 +3686,8 @@ interface WakeupOptions {
     assigneeAgentId: string;
     statusVersion?: number;
   };
+  /** MER-418: re-judge a stranded-sweep review-participant recovery under the issue lock (skipped when stale). */
+  reviewRecoveryGuard?: { retryOfRunId: string | null };
   /** Keep causally distinct external chat continuations out of an existing run. */
   allowRunCoalescing?: boolean;
 }
@@ -27325,6 +27327,82 @@ export function heartbeatService(
               finishedAt: new Date(),
             });
             return { kind: "skipped" as const };
+          }
+
+          // MER-418: a stranded-sweep review-participant recovery was decided
+          // outside this lock, and the card's answer and the answer's run
+          // commit separately, so the decision can be stale by now. Re-judge
+          // it here, deferred or direct: no recovery while the reviewer (as
+          // assignee) waits on a pending card whose answer wakes it, and none
+          // once a newer run of that reviewer on this issue exists (it served
+          // the stage; its own release and the next sweep judge what follows).
+          const reviewRecoveryGuard = opts.reviewRecoveryGuard;
+          if (reviewRecoveryGuard) {
+            const waitingOnOwnCard =
+              issue.status === "in_review" &&
+              issue.assigneeAgentId === agentId &&
+              (await tx
+                .select({ id: issueThreadInteractions.id })
+                .from(issueThreadInteractions)
+                .where(
+                  and(
+                    eq(issueThreadInteractions.companyId, issue.companyId),
+                    eq(issueThreadInteractions.issueId, issue.id),
+                    eq(issueThreadInteractions.status, "pending"),
+                    inArray(issueThreadInteractions.continuationPolicy, [
+                      "wake_assignee",
+                      "wake_assignee_on_accept",
+                    ]),
+                  ),
+                )
+                .limit(1)
+                .then((rows) => rows.length > 0));
+            // Compared inside Postgres: a JS Date keeps milliseconds only, so the source run's
+            // own microsecond timestamp would read as "newer" than itself.
+            const retryOfRunId = reviewRecoveryGuard.retryOfRunId;
+            const newerReviewerRun = !waitingOnOwnCard && retryOfRunId
+              ? await tx
+                  .select({ id: heartbeatRuns.id })
+                  .from(heartbeatRuns)
+                  .where(
+                    and(
+                      eq(heartbeatRuns.companyId, issue.companyId),
+                      eq(heartbeatRuns.agentId, agentId),
+                      ne(heartbeatRuns.id, retryOfRunId),
+                      sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+                      sql`${heartbeatRuns.createdAt} > (select src.created_at from heartbeat_runs src where src.id = ${retryOfRunId} and src.company_id = ${issue.companyId})`,
+                    ),
+                  )
+                  .limit(1)
+                  .then((rows) => rows[0] ?? null)
+              : null;
+            if (waitingOnOwnCard || newerReviewerRun) {
+              await tx.insert(agentWakeupRequests).values({
+                ...durableReceiptFields,
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason: "review_recovery_superseded",
+                payload: {
+                  ...(payload ?? {}),
+                  heartbeatSkip: {
+                    reason: waitingOnOwnCard
+                      ? "The reviewer is waiting on its own pending card; the answer resumes it."
+                      : "A newer run of the reviewer on this issue already served the review stage.",
+                    issueId: issue.id,
+                    retryOfRunId: reviewRecoveryGuard.retryOfRunId,
+                    newerRunId: newerReviewerRun?.id ?? null,
+                  },
+                },
+                status: "skipped",
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+                finishedAt: new Date(),
+              });
+              return { kind: "skipped" as const };
+            }
           }
 
           if (
