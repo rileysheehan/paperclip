@@ -414,6 +414,7 @@ import {
   parseIssueExecutionState,
   redactIssueMonitorExternalRef,
   setIssueExecutionPolicyMonitorScheduledBy,
+  stagesNewlyNamingAgent,
 } from "../services/issue-execution-policy.js";
 import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -15732,6 +15733,18 @@ export function issueRoutes(
         existing.assigneeAgentId,
         req.body.executionPolicy !== undefined && monitorChanged,
       );
+      // MER-317: an agent may route a stage to someone else, never to itself.
+      if (
+        req.actor.type === "agent" &&
+        actor.agentId &&
+        req.body.executionPolicy !== undefined &&
+        stagesNewlyNamingAgent(previousExecutionPolicy, nextExecutionPolicy, actor.agentId).length > 0
+      ) {
+        throw unprocessable(
+          "An agent cannot name itself as a participant of an execution stage. " +
+            "Name a different reviewer or approver, or ask the board.",
+        );
+      }
 
       const transition: ReturnType<typeof applyIssueExecutionPolicyTransition> = expectedStatusVersion !== undefined
         ? { patch: {} }
@@ -15759,6 +15772,7 @@ export function issueRoutes(
         reviewRequest: reviewRequest === undefined ? undefined : reviewRequest,
         monitorExplicitlyUpdated:
           req.body.executionPolicy !== undefined && monitorChanged,
+        forbidActorStageReselection: req.actor.type === "agent",
       });
       const decisionId = transition.decision ? randomUUID() : null;
       if (decisionId) {
