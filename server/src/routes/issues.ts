@@ -13203,11 +13203,15 @@ export function issueRoutes(
         existing.assigneeAgentId,
         req.body.executionPolicy !== undefined && monitorChanged,
       );
-      // MER-317: an agent may route a stage to someone else, never to itself.
+      // MER-317: an agent may route a stage to someone else, never to itself,
+      // unless it created the issue (a requester naming itself to review the
+      // work it asked for). Taking over a pending stage is refused for every
+      // agent in the transition below.
       if (
         req.actor.type === "agent" &&
         actor.agentId &&
         req.body.executionPolicy !== undefined &&
+        existing.createdByAgentId !== actor.agentId &&
         stagesNewlyNamingAgent(previousExecutionPolicy, nextExecutionPolicy, actor.agentId).length > 0
       ) {
         throw unprocessable(
