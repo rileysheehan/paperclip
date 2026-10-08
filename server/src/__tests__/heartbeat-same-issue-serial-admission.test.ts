@@ -518,7 +518,7 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
     30_000,
   );
 
-  it("feedback that arrives while the review runs is held, not dropped: the route's own mention wake runs after it", async () => {
+  it("2026.1005.0 (#14577): the route's own mention wake starts nothing; fresh feedback sent as a card is held, then served", async () => {
     const { companyId, workerId, marinId, issueId, interactionId, commentId } = await marinFixture();
     const cardRunId = await seedQueuedRun({
       companyId, agentId: marinId, issueId, contextSnapshot: cardContext(issueId, interactionId), createdAt: new Date(Date.now() - 1_000),
@@ -527,8 +527,9 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
     await heartbeat.resumeQueuedRuns();
     await started(cardRunId);
 
-    // The exact addWakeup call routes/issues.ts makes for an @-mention.
-    await heartbeat.wakeup(marinId, {
+    // The exact addWakeup call routes/issues.ts made for an @-mention before #14577: now refused outright, so a
+    // card plus its explanatory mention can no longer start a second review (the MER-366 pair).
+    const mentionRun = await heartbeat.wakeup(marinId, {
       source: "automation",
       triggerDetail: "system",
       reason: "issue_comment_mentioned",
@@ -536,36 +537,32 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
       requestedByActorType: "agent",
       requestedByActorId: workerId,
       contextSnapshot: {
-        issueId,
-        taskId: issueId,
-        commentId,
-        wakeCommentId: commentId,
-        wakeReason: "issue_comment_mentioned",
-        source: "comment.mention",
+        issueId, taskId: issueId, commentId, wakeCommentId: commentId,
+        wakeReason: "issue_comment_mentioned", source: "comment.mention",
       },
     });
-    const mentionRunFor = async () => db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .where(sql`${heartbeatRuns.agentId} = ${marinId} and ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${commentId}`)
-      .then((rows) => rows[0]?.id ?? null);
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    const early = await mentionRunFor();
-    if (early) expect(await stillWaiting(early)).toBe(true);
+    expect(mentionRun).toBeNull();
+    const byComment = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(sql`${heartbeatRuns.agentId} = ${marinId} and ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${commentId}`);
+    expect(byComment).toHaveLength(0);
+
+    // Fresh feedback through the supported route: a second card addressed to the reviewer while it reviews.
+    const feedbackCardId = await seedCard(companyId, issueId, workerId, marinId);
+    const feedbackRunId = await seedQueuedRun({
+      companyId, agentId: marinId, issueId, contextSnapshot: cardContext(issueId, feedbackCardId), createdAt: new Date(),
+    });
+    await heartbeat.resumeQueuedRuns();
+    expect(await stillWaiting(feedbackRunId)).toBe(true);
     expect(active.max.get(`${marinId}:${issueId}`)).toBe(1);
 
     gateFor(cardRunId).release();
     const cardRun = await settledRun(cardRunId);
-    let followUpId: string | null = null;
-    for (let attempt = 0; attempt < 100 && !followUpId; attempt += 1) {
-      followUpId = await mentionRunFor();
-      if (!followUpId) await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    expect(followUpId).not.toBeNull();
-    await started(followUpId!);
-    gateFor(followUpId!).release();
-    const followUp = await settledRun(followUpId!);
+    await started(feedbackRunId);
+    gateFor(feedbackRunId).release();
+    const followUp = await settledRun(feedbackRunId);
     expect(followUp.status).toBe("succeeded");
     expect(followUp.startedAt!.getTime()).toBeGreaterThanOrEqual(cardRun.finishedAt!.getTime());
-    expect(callsFor(followUpId!)[0]![0].context.wakeCommentId).toBe(commentId);
+    expect(callsFor(feedbackRunId)[0]![0].context.interactionId).toBe(feedbackCardId);
     expect(active.max.get(`${marinId}:${issueId}`)).toBe(1);
   }, 30_000);
 
@@ -604,16 +601,16 @@ describeEmbeddedPostgres("one execution per agent per issue (MER-370)", () => {
     expect(active.max.get(`${marinId}:${issueId}`)).toBe(1);
   }, 30_000);
 
-  it("keeps distinct reviewers: a card for Marin and a mention of Vasco on the same issue run side by side", async () => {
+  it("keeps distinct reviewers: a card for Marin and a card for Vasco on the same issue run side by side", async () => {
     const { companyId, workerId, marinId, issueId, interactionId } = await marinFixture();
     const vascoId = await seedAgent(companyId, "Vasco");
-    const vascoCommentId = await seedComment(companyId, issueId, workerId, "@Vasco please audit the plan's rotation scope.");
+    const vascoCardId = await seedCard(companyId, issueId, workerId, vascoId);
     const t0 = Date.now() - 60_000;
     const marinRunId = await seedQueuedRun({
       companyId, agentId: marinId, issueId, contextSnapshot: cardContext(issueId, interactionId), createdAt: new Date(t0),
     });
     const vascoRunId = await seedQueuedRun({
-      companyId, agentId: vascoId, issueId, contextSnapshot: mentionContext(issueId, vascoCommentId), createdAt: new Date(t0 + 1_000),
+      companyId, agentId: vascoId, issueId, contextSnapshot: cardContext(issueId, vascoCardId), createdAt: new Date(t0 + 1_000),
     });
 
     await heartbeat.resumeQueuedRuns();
