@@ -843,6 +843,8 @@ export interface WakeupOptions {
     monitorNextCheckAt?: string;
     monitorWakeRequestedAt?: string;
   };
+  /** MER-418: re-judge a stranded-sweep review-participant recovery under the issue lock (skipped when stale). */
+  reviewRecoveryGuard?: { retryOfRunId: string | null };
   /** Keep causally distinct external chat continuations out of an existing run. */
   allowRunCoalescing?: boolean;
 }
