@@ -17329,26 +17329,32 @@ export function heartbeatService(
       if (settlingOwner) return null;
     }
     if (issueId) {
-      // MER-370: one execution per agent per issue. An agent that is not the
-      // issue's assignee never takes the issue execution lock, so its wakes on
-      // one issue (a card addressed to it, and the comment that mentions it
-      // about that card) are queued as separate runs and, with free slots,
-      // started side by side as two full reviews. Leave this run queued while
-      // the same agent already has a running run on the same issue; the
-      // executor's finally block retries this agent when that run ends, and
-      // the claim then re-checks staleness against what that run decided.
-      // Runs on other issues still take the free slots.
-      const [sameIssueRunning] = await db.select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(and(
+      // MER-370: a card addressed to this agent and its handoff (a comment by
+      // the card's creator that mentions this agent) are one review request.
+      // Hold this run while the same review is already running for the agent,
+      // and hold a queued handoff for its queued card run, which takes the
+      // handoff's comments into the one review when it is claimed. Other
+      // cards, other reviewers, other issues and other comments are untouched.
+      const review = await cardReviewOf(run);
+      if (review) {
+        const siblings = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.companyId, run.companyId),
           eq(heartbeatRuns.agentId, run.agentId),
-          eq(heartbeatRuns.status, "running"),
+          inArray(heartbeatRuns.status, ["queued", "running"]),
           ne(heartbeatRuns.id, run.id),
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-        ))
-        .limit(1);
-      if (sameIssueRunning) return null;
+        ));
+        for (const sibling of siblings) {
+          const siblingContext = parseObject(sibling.contextSnapshot);
+          const siblingReview = sibling.status === "running" &&
+            readNonEmptyString(siblingContext.interactionId) === review.interactionId
+            ? { interactionId: review.interactionId, kind: "card" as const }
+            : await cardReviewOf(sibling);
+          if (siblingReview?.interactionId !== review.interactionId) continue;
+          if (sibling.status === "running") return null;
+          if (review.kind === "handoff" && siblingReview.kind === "card") return null;
+        }
+      }
     }
     if (issueId) {
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
@@ -17948,7 +17954,156 @@ export function heartbeatService(
         );
     }
 
-    return claimed;
+    return absorbCardHandoffs(claimed);
+  }
+
+  // MER-370: which named card review a run belongs to, if any. A card run is
+  // the addressee wake of a still-pending card. A handoff is a mention wake
+  // whose comments were all written by the agent that created a still-pending
+  // card addressed to this agent on the same issue. Anything else is null.
+  async function cardReviewOf(
+    run: typeof heartbeatRuns.$inferSelect,
+  ): Promise<{ interactionId: string; kind: "card" | "handoff" } | null> {
+    const context = parseObject(run.contextSnapshot);
+    const issueId = readNonEmptyString(context.issueId);
+    if (!issueId) return null;
+    const interactionId = readNonEmptyString(context.interactionId);
+    if (interactionId) {
+      if (
+        context.wakeReason !== "interaction_pending" ||
+        readNonEmptyString(context.interactionStatus)
+      )
+        return null;
+      const [card] = await db
+        .select({ status: issueThreadInteractions.status, addresseeAgentId: issueThreadInteractions.addresseeAgentId })
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.id, interactionId),
+          eq(issueThreadInteractions.companyId, run.companyId),
+          eq(issueThreadInteractions.issueId, issueId),
+        ))
+        .limit(1);
+      return card?.status === "pending" && card.addresseeAgentId === run.agentId
+        ? { interactionId, kind: "card" }
+        : null;
+    }
+    if (context.wakeReason !== "issue_comment_mentioned") return null;
+    const commentIds = extractWakeCommentIds(context);
+    if (commentIds.length === 0) return null;
+    const comments = await db
+      .select({ authorAgentId: issueComments.authorAgentId })
+      .from(issueComments)
+      .where(and(
+        inArray(issueComments.id, commentIds),
+        eq(issueComments.companyId, run.companyId),
+        eq(issueComments.issueId, issueId),
+      ));
+    const authors = [...new Set(comments.map((comment) => comment.authorAgentId))];
+    if (comments.length !== commentIds.length || authors.length !== 1 || !authors[0]) return null;
+    const [card] = await db
+      .select({ id: issueThreadInteractions.id })
+      .from(issueThreadInteractions)
+      .where(and(
+        eq(issueThreadInteractions.companyId, run.companyId),
+        eq(issueThreadInteractions.issueId, issueId),
+        eq(issueThreadInteractions.status, "pending"),
+        eq(issueThreadInteractions.addresseeAgentId, run.agentId),
+        eq(issueThreadInteractions.createdByAgentId, authors[0]),
+      ))
+      .orderBy(desc(issueThreadInteractions.createdAt))
+      .limit(1);
+    return card ? { interactionId: card.id, kind: "handoff" } : null;
+  }
+
+  // MER-370: when a card run is claimed, its queued handoff runs are not
+  // started. Their comments join the card run's wake (the agent reads them in
+  // this one review), the handoff runs end cancelled with
+  // `card_handoff_coalesced`, and their wakes are recorded as coalesced into it.
+  async function absorbCardHandoffs(claimed: typeof heartbeatRuns.$inferSelect) {
+    const context = parseObject(claimed.contextSnapshot);
+    const issueId = readNonEmptyString(context.issueId);
+    const interactionId = readNonEmptyString(context.interactionId);
+    if (
+      !issueId || !interactionId ||
+      context.wakeReason !== "interaction_pending" ||
+      readNonEmptyString(context.interactionStatus)
+    )
+      return claimed;
+    const queued = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, claimed.companyId),
+      eq(heartbeatRuns.agentId, claimed.agentId),
+      eq(heartbeatRuns.status, "queued"),
+      ne(heartbeatRuns.id, claimed.id),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+    ));
+    const handoffs: Array<typeof heartbeatRuns.$inferSelect> = [];
+    for (const candidate of queued) {
+      const review = await cardReviewOf(candidate);
+      if (review?.kind === "handoff" && review.interactionId === interactionId) handoffs.push(candidate);
+    }
+    if (handoffs.length === 0) return claimed;
+    const now = new Date();
+    return db.transaction(async (tx) => {
+      const absorbedRunIds: string[] = [];
+      const absorbedCommentIds: string[] = [];
+      for (const handoff of handoffs) {
+        const [cancelled] = await tx
+          .update(heartbeatRuns)
+          .set({
+            status: "cancelled",
+            errorCode: "card_handoff_coalesced",
+            error: `Handoff delivered in card review run ${claimed.id}`,
+            finishedAt: now,
+            updatedAt: now,
+          })
+          .where(and(eq(heartbeatRuns.id, handoff.id), eq(heartbeatRuns.status, "queued")))
+          .returning();
+        if (!cancelled) continue;
+        if (handoff.wakeupRequestId) {
+          await tx
+            .update(agentWakeupRequests)
+            .set({ status: "coalesced", runId: claimed.id, finishedAt: now, updatedAt: now })
+            .where(eq(agentWakeupRequests.id, handoff.wakeupRequestId));
+        }
+        absorbedRunIds.push(handoff.id);
+        absorbedCommentIds.push(...extractWakeCommentIds(parseObject(handoff.contextSnapshot)));
+      }
+      if (absorbedRunIds.length === 0) return claimed;
+      const [current] = await tx.select().from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, claimed.id)).for("update");
+      const currentContext = parseObject(current?.contextSnapshot ?? claimed.contextSnapshot);
+      const commentIds = mergeWakeCommentIds(currentContext[WAKE_COMMENT_IDS_KEY], absorbedCommentIds);
+      const latestCommentId = commentIds[commentIds.length - 1];
+      const nextContext: Record<string, unknown> = {
+        ...currentContext,
+        [WAKE_COMMENT_IDS_KEY]: commentIds,
+        commentId: latestCommentId,
+        wakeCommentId: latestCommentId,
+        cardHandoffRunIds: [
+          ...(Array.isArray(currentContext.cardHandoffRunIds) ? currentContext.cardHandoffRunIds : []),
+          ...absorbedRunIds,
+        ],
+      };
+      delete nextContext[PAPERCLIP_WAKE_PAYLOAD_KEY];
+      const [updated] = await tx
+        .update(heartbeatRuns)
+        .set({ contextSnapshot: nextContext, updatedAt: now })
+        .where(eq(heartbeatRuns.id, claimed.id))
+        .returning();
+      await appendHeartbeatRunEvent(tx as unknown as Db, {
+        companyId: claimed.companyId,
+        runId: claimed.id,
+        agentId: claimed.agentId,
+        eventType: "lifecycle",
+        stream: "system",
+        level: "info",
+        message: "Handoff comments delivered in this card review",
+        payload: {
+          cardHandoffCoalesced: { interactionId, runIds: absorbedRunIds, commentIds: absorbedCommentIds },
+        },
+      });
+      return updated ?? claimed;
+    });
   }
 
   // startNextQueuedRunForAgent checks admission suppression once, then claims
