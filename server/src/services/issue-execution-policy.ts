@@ -53,6 +53,13 @@ type TransitionInput = {
   commentBody?: string | null;
   reviewRequest?: IssueExecutionState["reviewRequest"] | null;
   monitorExplicitlyUpdated?: boolean;
+  /**
+   * Set by the issue update route for agent actors. A pending stage whose
+   * current participant is no longer in its policy is never handed to the
+   * agent making the request: the agent would otherwise approve a stage it
+   * placed itself on (MER-317).
+   */
+  forbidActorStageReselection?: boolean;
 };
 
 type TransitionResult = {
@@ -500,6 +507,26 @@ function stageHasParticipant(stage: IssueExecutionStage, participant: IssueExecu
   return stage.participants.some((candidate) => principalsEqual(candidate, participant));
 }
 
+/**
+ * Stages of `next` that name `agentId` as a participant while the stage with
+ * the same id in `previous` did not (a stage with a new id counts as new).
+ * The issue update route refuses such a write from that agent: a participant
+ * an agent wrote in for itself is not an independent reviewer (MER-317).
+ */
+export function stagesNewlyNamingAgent(
+  previous: IssueExecutionPolicy | null,
+  next: IssueExecutionPolicy | null,
+  agentId: string,
+): IssueExecutionStage[] {
+  if (!next) return [];
+  const self: IssueExecutionStagePrincipal = { type: "agent", agentId, userId: null };
+  return next.stages.filter((stage) => {
+    if (!stageHasParticipant(stage, self)) return false;
+    const before = previous ? findStageById(previous, stage.id) : null;
+    return !before || !stageHasParticipant(before, self);
+  });
+}
+
 function patchForPrincipal(principal: IssueExecutionStagePrincipal | null) {
   if (!principal) {
     return { assigneeAgentId: null, assigneeUserId: null };
@@ -781,6 +808,12 @@ function applyIssueExecutionStageTransition(input: TransitionInput): TransitionR
           returnAssignee: existingState?.returnAssignee ?? null,
         });
         return { patch };
+      }
+      if (input.forbidActorStageReselection && actor?.type === "agent" && principalsEqual(participant, actor)) {
+        throw unprocessable(
+          `An agent cannot take over a pending ${activeStage.type} stage by changing its participants. ` +
+            "Leave the current participant in the stage, or ask the board to reassign it.",
+        );
       }
 
       buildPendingStagePatch({
