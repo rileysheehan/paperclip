@@ -786,6 +786,103 @@ describe("releaseIssueExecution", () => {
     expect(result.outcome.kind === "blocked" && result.outcome.noticeKind).toBe("immediate_execution_path");
     expect(recovery.escalateStrandedAssignedIssue).toHaveBeenCalledTimes(1);
   });
+
+  // MER-418 (MER-373, 2026-10-08): the stranded-issue sweep queued a review recovery for Wren in the
+  // instant between Riley's answer and the answer's run, so it was deferred behind that run. The run
+  // asked a new question and ended; the recovery was promoted anyway and spent the reviewer's last
+  // run of the day while the new card waited.
+  describe("a review-participant recovery deferred behind a run", () => {
+    const REVIEWER = AGENT.id;
+    const reviewIssue = (overrides: Partial<IssueSnapshot> = {}): IssueSnapshot => ({
+      ...ISSUE,
+      status: "in_review",
+      assigneeAgentId: REVIEWER,
+      executionState: {
+        status: "pending",
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: REVIEWER },
+      },
+      ...overrides,
+    });
+    // The finishing run is the reviewer's own answer run, as on MER-373 (not itself recovery-eligible).
+    const answerRun: RunSnapshot = {
+      ...RUN,
+      id: "answer-run",
+      agentId: REVIEWER,
+      status: "succeeded",
+      contextSnapshot: { issueId: ISSUE.id, wakeReason: "issue_commented" },
+    };
+    const recoveryWake = () =>
+      wakeCandidate({
+        id: "review-recovery-wake",
+        reason: "issue_execution_deferred",
+        requestedByActorType: "system",
+        requestedByActorId: null,
+        wakeReason: "execution_review_participant_recovery",
+        deferredContextSeed: {
+          wakeReason: "execution_review_participant_recovery",
+          retryReason: "execution_review_participant_recovery",
+          retryOfRunId: "older-reviewer-run",
+          source: "issue.execution_review_recovery",
+        },
+      });
+
+    async function drain(candidate: DeferredWakeCandidate, issue: IssueSnapshot, pendingCard: boolean) {
+      const queue = [candidate];
+      const transaction = createFakeTransaction({
+        findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+        hasPendingWakeInteraction: vi.fn(async () => pendingCard),
+      });
+      const release = createReleaseIssueExecution({
+        issueLock: createFakeIssueLock(createFakeHost(), transaction, issue, answerRun),
+        recovery: createFakeRecovery(),
+      });
+      const result = await release({ companyId: RUN.companyId, runId: answerRun.id, now: new Date() });
+      return { result, transaction };
+    }
+
+    it("is cancelled, not promoted, while the reviewer waits on its own pending card", async () => {
+      const { result, transaction } = await drain(recoveryWake(), reviewIssue(), true);
+      expect(transaction.hasPendingWakeInteraction).toHaveBeenCalledWith({ companyId: RUN.companyId, issueId: ISSUE.id });
+      expect(transaction.cancelDeferredWake).toHaveBeenCalledWith(
+        expect.objectContaining({ wakeId: "review-recovery-wake" }),
+      );
+      expect(transaction.claimDeferredWakeForPromotion).not.toHaveBeenCalled();
+      expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+      expect(transaction.queueReviewParticipantRecoveryRun).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("released");
+    });
+
+    it("is still promoted when no card is pending", async () => {
+      const { result, transaction } = await drain(recoveryWake(), reviewIssue(), false);
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("promoted");
+    });
+
+    it("is still promoted when the pending card's answer would wake another assignee", async () => {
+      const { result, transaction } = await drain(recoveryWake(), reviewIssue({ assigneeAgentId: "executor" }), true);
+      expect(transaction.hasPendingWakeInteraction).not.toHaveBeenCalled();
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("promoted");
+    });
+
+    it("is still promoted when the review stage has moved to another participant", async () => {
+      const issue = reviewIssue({
+        executionState: { status: "pending", currentParticipant: { type: "agent", agentId: "second-reviewer" } },
+      });
+      const { result, transaction } = await drain(recoveryWake(), issue, true);
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("promoted");
+    });
+
+    it("leaves an ordinary deferred wake alone behind a pending card", async () => {
+      const ordinary = wakeCandidate({ id: "comment-wake" });
+      const { result, transaction } = await drain(ordinary, reviewIssue(), true);
+      expect(transaction.hasPendingWakeInteraction).not.toHaveBeenCalled();
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("promoted");
+    });
+  });
 });
 
 const ACTIVE_EXECUTION_RUN: WakeAdmissionActiveExecutionRun = {
