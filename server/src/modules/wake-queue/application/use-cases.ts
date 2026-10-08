@@ -65,6 +65,13 @@ function isExecutionReviewParticipantRecoveryEligibleRun(run: Pick<RunSnapshot, 
     || isExecutionReviewParticipantRecoveryRun(run);
 }
 
+function isExecutionReviewParticipantRecoveryWake(
+  candidate: Pick<DeferredWakeCandidate, "reason" | "deferredContextSeed">,
+): boolean {
+  return candidate.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON ||
+    readNonEmptyString(candidate.deferredContextSeed.retryReason) === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON;
+}
+
 function didAutomaticRecoveryFail(
   run: Pick<RunSnapshot, "status" | "contextSnapshot">,
   expectedRetryReason: "assignment_recovery" | "issue_continuation_needed",
@@ -205,6 +212,32 @@ async function runReleaseDrain(
         wakeId: candidate.id,
         agentId: candidate.agentId,
         reason: "Delegation closing note refers to completed child work",
+        now: input.now,
+      });
+      continue;
+    }
+
+    // A review-participant recovery deferred behind another run was decided
+    // before that run. By its release the reviewer may be waiting on its own
+    // card again: the stranded-issue sweep can queue the recovery in the
+    // instant between a card's answer and the answer's run, and the answer's
+    // run can then ask a new question (MER-418, from MER-373). Apply the
+    // release tail's waiting rule at promotion as well: while the reviewer is
+    // the assignee and a card whose answer wakes the assignee is pending, that
+    // answer is its continuation, not a recovery retry. The sweep re-judges
+    // fresh state if nothing else resumes it.
+    if (
+      isExecutionReviewParticipantRecoveryWake(candidate) &&
+      issue.status === "in_review" &&
+      !issue.assigneeUserId &&
+      issue.assigneeAgentId === candidate.agentId &&
+      currentAgentParticipant(issue)?.agentId === candidate.agentId &&
+      await ports.transaction.hasPendingWakeInteraction({ companyId: run.companyId, issueId: issue.id })
+    ) {
+      await ports.transaction.cancelDeferredWake({
+        companyId: run.companyId,
+        wakeId: candidate.id,
+        reason: "Review recovery no longer applies: the reviewer is waiting on its own pending card",
         now: input.now,
       });
       continue;
