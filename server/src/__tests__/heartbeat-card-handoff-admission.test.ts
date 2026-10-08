@@ -608,6 +608,26 @@ describeEmbeddedPostgres("one review per named card and its handoff (MER-370)", 
     expect(deliveredIn(cardRunId)).not.toContain(auditNoteId);
   }, 30_000);
 
+  it("a handoff belongs to the pending card, not to a newer card that is already answered", async () => {
+    const { companyId, workerId, marinId, issueId, plan, interactionId, handoffId } = await fixture();
+    const answeredCardId = await seedCard({ companyId, issueId, workerId, addresseeAgentId: marinId, document: plan });
+    await db.update(issueThreadInteractions)
+      .set({ status: "accepted", resolvedAt: new Date(), createdAt: new Date(Date.now() + 5_000) })
+      .where(eq(issueThreadInteractions.id, answeredCardId));
+    const t0 = Date.now() - 60_000;
+    const cardRunId = await seedQueuedRun({
+      companyId, agentId: marinId, issueId, contextSnapshot: cardContext(issueId, interactionId), createdAt: new Date(t0),
+    });
+    const handoffRunId = await seedQueuedRun({
+      companyId, agentId: marinId, issueId, contextSnapshot: mentionContext(issueId, handoffId), createdAt: new Date(t0 + 1_000),
+    });
+    await heartbeat.resumeQueuedRuns();
+    await started(cardRunId);
+    expect(deliveredIn(cardRunId)).toContain(handoffId);
+    expect(await runRow(handoffRunId)).toMatchObject({ status: "cancelled", errorCode: "card_handoff_coalesced" });
+    expect(calls()).toHaveLength(1);
+  }, 30_000);
+
   // ---- revisions, staleness, withdrawal ------------------------------------
 
   it("a fresh revision with a new card gets its own review; the answered one is not reviewed again", async () => {

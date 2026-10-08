@@ -17345,11 +17345,7 @@ export function heartbeatService(
           sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         ));
         for (const sibling of siblings) {
-          const siblingContext = parseObject(sibling.contextSnapshot);
-          const siblingReview = sibling.status === "running" &&
-            readNonEmptyString(siblingContext.interactionId) === review.interactionId
-            ? { interactionId: review.interactionId, kind: "card" as const }
-            : await cardReviewOf(sibling);
+          const siblingReview = await cardReviewOf(sibling);
           if (siblingReview?.interactionId !== review.interactionId) continue;
           if (sibling.status === "running") return null;
           if (review.kind === "handoff" && siblingReview.kind === "card") return null;
@@ -17958,7 +17954,7 @@ export function heartbeatService(
   }
 
   // MER-370: which named card review a run belongs to, if any. A card run is
-  // the addressee wake of a still-pending card. A handoff is a mention wake
+  // an addressee wake of a card. A handoff is a mention wake
   // whose comments were all written by the agent that created a still-pending
   // card addressed to this agent on the same issue. Anything else is null.
   async function cardReviewOf(
@@ -17969,21 +17965,9 @@ export function heartbeatService(
     if (!issueId) return null;
     const interactionId = readNonEmptyString(context.interactionId);
     if (interactionId) {
-      if (
-        context.wakeReason !== "interaction_pending" ||
-        readNonEmptyString(context.interactionStatus)
-      )
-        return null;
-      const [card] = await db
-        .select({ status: issueThreadInteractions.status, addresseeAgentId: issueThreadInteractions.addresseeAgentId })
-        .from(issueThreadInteractions)
-        .where(and(
-          eq(issueThreadInteractions.id, interactionId),
-          eq(issueThreadInteractions.companyId, run.companyId),
-          eq(issueThreadInteractions.issueId, issueId),
-        ))
-        .limit(1);
-      return card?.status === "pending" && card.addresseeAgentId === run.agentId
+      // Whether the card still needs this agent is decided at the claim
+      // (MER-309's gate, under the card's row lock), not here.
+      return context.wakeReason === "interaction_pending" && !readNonEmptyString(context.interactionStatus)
         ? { interactionId, kind: "card" }
         : null;
     }
