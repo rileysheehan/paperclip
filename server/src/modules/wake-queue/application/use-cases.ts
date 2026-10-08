@@ -65,11 +65,26 @@ function isExecutionReviewParticipantRecoveryEligibleRun(run: Pick<RunSnapshot, 
     || isExecutionReviewParticipantRecoveryRun(run);
 }
 
-function isExecutionReviewParticipantRecoveryWake(
-  candidate: Pick<DeferredWakeCandidate, "reason" | "deferredContextSeed">,
+// A deferred wake that is ONLY a review-participant recovery. Admission can merge
+// fresh input (a board comment, an interaction answer) into a deferred recovery;
+// the merged receipt keeps the recovery `retryReason` but takes the input's
+// `wakeReason` and comment ids, and must still be delivered (Vasco, MER-424).
+function isPureReviewParticipantRecoveryWake(
+  candidate: Pick<
+    DeferredWakeCandidate,
+    "deferredContextSeed" | "payload" | "queuedCommentIds" | "deferredCommentIds"
+  >,
 ): boolean {
-  return candidate.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON ||
-    readNonEmptyString(candidate.deferredContextSeed.retryReason) === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON;
+  const seed = candidate.deferredContextSeed;
+  return readNonEmptyString(seed.retryReason) === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON &&
+    readNonEmptyString(seed.wakeReason) === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON &&
+    candidate.queuedCommentIds.length === 0 &&
+    candidate.deferredCommentIds.length === 0 &&
+    // (`preservesIndependentContinuation` is true for every non-comment reason, recovery included, so it
+    // cannot tell fresh input apart; these fields can.)
+    seed.resumeIntent !== true &&
+    seed.interactionId === undefined &&
+    candidate.payload.mutation === undefined;
 }
 
 function didAutomaticRecoveryFail(
@@ -218,7 +233,7 @@ async function runReleaseDrain(
     // answer is its continuation, not a recovery retry. The sweep re-judges
     // fresh state if nothing else resumes it.
     if (
-      isExecutionReviewParticipantRecoveryWake(candidate) &&
+      isPureReviewParticipantRecoveryWake(candidate) &&
       issue.status === "in_review" &&
       !issue.assigneeUserId &&
       issue.assigneeAgentId === candidate.agentId &&

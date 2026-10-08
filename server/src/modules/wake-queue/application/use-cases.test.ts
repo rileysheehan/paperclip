@@ -832,6 +832,10 @@ describe("releaseIssueExecution", () => {
       const transaction = createFakeTransaction({
         findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
         hasPendingWakeInteraction: vi.fn(async () => pendingCard),
+        // Queued comments are live (not yet read by any run).
+        getQueuedCommentLiveness: vi.fn(async (input: { queuedCommentIds: string[] }) => ({
+          liveNonSelfCommentIds: input.queuedCommentIds, containedSelfAuthoredComment: false,
+        })),
       });
       const release = createReleaseIssueExecution({
         issueLock: createFakeIssueLock(createFakeHost(), transaction, issue, answerRun),
@@ -880,6 +884,33 @@ describe("releaseIssueExecution", () => {
       const { result, transaction } = await drain(ordinary, reviewIssue(), true);
       expect(transaction.hasPendingWakeInteraction).not.toHaveBeenCalled();
       expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+      expect(result.outcome.kind).toBe("promoted");
+    });
+
+    // Vasco, MER-424: admission merges a board comment into the deferred recovery. The receipt keeps the
+    // recovery retryReason but carries fresh input, so it must still be delivered.
+    it.each([
+      ["a merged board comment", { wakeReason: "issue_commented", queuedCommentIds: ["c1"], deferredCommentIds: ["c1"] }],
+      ["a merged interaction answer", { wakeReason: "issue_commented", payload: { mutation: "interaction" } }],
+      ["an explicit resume", { resumeIntent: true }],
+    ] as const)("still promotes a recovery receipt carrying %s behind a pending card", async (_label, merge) => {
+      const base = recoveryWake();
+      const m = merge as Record<string, unknown>;
+      const candidate = wakeCandidate({
+        ...base,
+        queuedCommentIds: (m.queuedCommentIds as string[] | undefined) ?? [],
+        deferredCommentIds: (m.deferredCommentIds as string[] | undefined) ?? [],
+        payload: (m.payload as Record<string, unknown> | undefined) ?? {},
+        deferredContextSeed: {
+          ...base.deferredContextSeed,
+          ...(m.wakeReason ? { wakeReason: m.wakeReason } : {}),
+          ...(m.resumeIntent ? { resumeIntent: true } : {}),
+        },
+      });
+      const { result, transaction } = await drain(candidate, reviewIssue(), true);
+      expect(transaction.cancelDeferredWake).not.toHaveBeenCalledWith(
+        expect.objectContaining({ wakeId: "review-recovery-wake" }),
+      );
       expect(result.outcome.kind).toBe("promoted");
     });
   });
