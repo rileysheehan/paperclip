@@ -201,6 +201,7 @@ type RecoveryWakeupOptions = {
     statuses: string[];
     assigneeAgentId: string;
   };
+  reviewRecoveryGuard?: { retryOfRunId: string | null };
 };
 
 type RecoveryWakeup = (
@@ -1985,6 +1986,11 @@ export function recoveryService(
               assigneeAgentId: input.agentId,
             },
           }
+        : {}),
+      // MER-418: this decision was made outside the issue lock; admission
+      // re-judges it there (reviewer waiting on its card, or a newer run).
+      ...(input.reason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON
+        ? { reviewRecoveryGuard: { retryOfRunId: input.retryOfRunId ?? null } }
         : {}),
       payload: withRecoveryContext(
         {
