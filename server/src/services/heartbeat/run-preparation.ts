@@ -843,6 +843,8 @@ export interface WakeupOptions {
     /** Internal diagnostic only; the callback cannot grant admission. */
     onExecutionDeferred?: (blockerCause: string, recoveryActionId?: string | null) => void;
   };
+  /** MER-418: re-judge a stranded-sweep review-participant recovery under the issue lock (skipped when stale). */
+  reviewRecoveryGuard?: { retryOfRunId: string | null };
   /** Keep causally distinct external chat continuations out of an existing run. */
   allowRunCoalescing?: boolean;
   /** Durable deferred wake request already saved with the triggering domain write. */

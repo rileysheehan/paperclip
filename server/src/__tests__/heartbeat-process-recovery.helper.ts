@@ -12322,6 +12322,222 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     });
   }
 
+  // Vasco's MER-424 adverse probes (his bundle, unedited): fresh input merged into a
+  // stale deferred recovery must still be delivered, and a sweep decision admitted
+  // after the answer run released must be re-judged at admission.
+  it("Vasco MER424 preserves new user input merged into a stale deferred recovery", async () => {
+    const { companyId, agentId, issueId, runId, stageId } =
+      await seedInReviewParticipantRunFixture({ wakeReason: "issue_commented" });
+    let releaseAdapter!: () => void;
+    const started = new Promise<void>((resolve) => {
+      mockAdapterExecute.mockImplementationOnce(async () => {
+        resolve();
+        await new Promise<void>((release) => { releaseAdapter = release; });
+        return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+          summary: "Answer run left a new question.", provider: "test", model: "test-model" };
+      });
+    });
+    const heartbeat = heartbeatService(db);
+    await heartbeat.resumeQueuedRuns();
+    await started;
+    const deferredWakeId = randomUUID();
+    const oldRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: oldRunId, companyId, agentId,
+      invocationSource: "automation", triggerDetail: "system", status: "succeeded",
+      contextSnapshot: { issueId, wakeReason: "execution_review_requested" },
+      createdAt: new Date("2026-03-18T23:50:00Z"), startedAt: new Date("2026-03-18T23:50:00Z"),
+      finishedAt: new Date("2026-03-18T23:55:00Z") });
+    const context = { issueId, taskId: issueId, taskKey: issueId,
+      source: "issue.execution_review_recovery", wakeReason: "execution_review_participant_recovery",
+      retryReason: "execution_review_participant_recovery", retryOfRunId: oldRunId,
+      currentStageId: stageId, currentStageType: "review" };
+    await db.insert(agentWakeupRequests).values({
+      id: deferredWakeId, companyId, agentId, source: "automation", triggerDetail: "system",
+      reason: "issue_execution_deferred", status: "deferred_issue_execution",
+      requestedByActorType: "system", requestedByActorId: null,
+      payload: { issueId, retryOfRunId: oldRunId, currentStageId: stageId,
+        currentStageType: "review", _paperclipWakeContext: context },
+    });
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId,
+      authorType: "user", authorUserId: "responsible-user", body: "New direction while the question waits." });
+    try {
+      await heartbeat.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: "responsible-user",
+        payload: { issueId, commentId, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented",
+          wakeCommentId: commentId, commentId, source: "issue.comment" },
+      });
+      const merged = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferredWakeId)).then((rows) => rows[0]!);
+      console.log("MER424_MERGED_BEFORE_RELEASE", JSON.stringify({
+        status: merged.status, coalescedCount: merged.coalescedCount,
+        context: (merged.payload as Record<string, unknown>)._paperclipWakeContext,
+      }));
+      expect(JSON.stringify(merged.payload)).toContain(commentId);
+      expect(merged.coalescedCount).toBe(1);
+      // New input arrives first; the still-running reviewer then asks its
+      // next question. A user comment cannot supersede a not-yet-created card.
+      await db.insert(issueThreadInteractions).values({
+        id: randomUUID(), companyId, issueId, kind: "ask_user_questions", status: "pending",
+        continuationPolicy: "wake_assignee", createdByAgentId: agentId, sourceRunId: runId,
+        payload: { version: 1, questions: [{ id: "q1", prompt: "Which direction?" }] },
+      });
+    } finally { releaseAdapter(); }
+    await waitForRunToSettle(heartbeat, runId, 8000);
+    await waitForValue(async () => {
+      const wake = await db.select().from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, deferredWakeId)).then((rows) => rows[0]!);
+      return wake.status !== "deferred_issue_execution" ? wake : null;
+    }, 8000);
+    await waitForHeartbeatIdle(db, 8000);
+    const finalWake = await db.select().from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.id, deferredWakeId)).then((rows) => rows[0]!);
+    const allRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    const delivered = allRuns.filter((row) => row.id !== runId && row.startedAt &&
+      JSON.stringify(row.contextSnapshot).includes(commentId));
+    console.log("MER424_MERGED_AFTER_RELEASE", JSON.stringify({
+      wakeStatus: finalWake.status, runId: finalWake.runId, error: finalWake.error,
+      adapterCalls: mockAdapterExecute.mock.calls.length, deliveredRuns: delivered.length,
+    }));
+    expect(delivered).toHaveLength(1);
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(2);
+  });
+
+  it("Vasco MER424 revalidates stale sweep recovery queued after the answer run released", async () => {
+    const { companyId, agentId, issueId, runId, wakeupRequestId } =
+      await seedInReviewParticipantRunFixture();
+    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date("2026-03-19T00:00:00.000Z"),
+      finishedAt, updatedAt: finishedAt }).where(eq(heartbeatRuns.id, runId));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt, updatedAt: finishedAt })
+      .where(eq(agentWakeupRequests.id, wakeupRequestId));
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(eq(issues.id, issueId));
+    const heartbeat = heartbeatService(db);
+    let cardId: string | null = null;
+    let answerRunId: string | null = null;
+    const recovery = recoveryService(db, {
+      enqueueWakeup: async (target, opts) => {
+        expect(opts.reason).toBe("execution_review_participant_recovery");
+        // Pause the sweep at its existing production port after it judged no
+        // pending card. Let the answer's real run start, ask, finish and release
+        // before admitting the already-decided recovery wake.
+        mockAdapterExecute.mockImplementationOnce(async () => {
+          cardId = randomUUID();
+          await db.insert(issueThreadInteractions).values({
+            id: cardId, companyId, issueId, kind: "ask_user_questions", status: "pending",
+            continuationPolicy: "wake_assignee", createdByAgentId: agentId,
+            payload: { version: 1, questions: [{ id: "q1", prompt: "A new question?" }] },
+          });
+          return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+            summary: "Answer run asked its next question.", provider: "test", model: "test-model" };
+        });
+        const commentId = randomUUID();
+        await db.insert(issueComments).values({ id: commentId, companyId, issueId,
+          authorType: "user", authorUserId: "responsible-user", body: "The answer arrived." });
+        const answer = await heartbeat.wakeup(agentId, {
+          source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: "responsible-user",
+          payload: { issueId, commentId },
+          contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented",
+            wakeCommentId: commentId, commentId, source: "issue.comment" },
+        });
+        expect(answer).not.toBeNull();
+        answerRunId = answer!.id;
+        await waitForRunToSettle(heartbeat, answer!.id, 8000);
+        const released = await waitForValue(async () => {
+          const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+          return issue.executionRunId === null ? issue : null;
+        }, 8000);
+        expect(released).toBeTruthy();
+        expect(cardId).not.toBeNull();
+        return heartbeat.wakeup(target, opts);
+      },
+    });
+    await recovery.reconcileStrandedAssignedIssues();
+    await waitForHeartbeatIdle(db, 8000);
+    const allRuns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId));
+    const staleRuns = allRuns.filter((row) => row.id !== runId && row.id !== answerRunId && row.startedAt &&
+      (row.contextSnapshot as Record<string, unknown>)?.retryReason === "execution_review_participant_recovery");
+    console.log("MER424_DIRECT_STALE_SWEEP", JSON.stringify({ cardId, answerRunId,
+      staleStartedRuns: staleRuns.map((row) => ({ id: row.id, status: row.status })),
+      adapterCalls: mockAdapterExecute.mock.calls.length }));
+    expect(staleRuns).toHaveLength(0);
+  });
+
+  // MER-418 r2 controls for the admission guard: a sweep recovery with nothing
+  // stale is still admitted; one made stale by a newer reviewer run that asked
+  // nothing is skipped, and the next sweep recovers from that newer run.
+  async function seedFinishedReviewer() {
+    const fx = await seedInReviewParticipantRunFixture();
+    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date("2026-03-19T00:00:00.000Z"),
+      finishedAt, updatedAt: finishedAt }).where(eq(heartbeatRuns.id, fx.runId));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt, updatedAt: finishedAt })
+      .where(eq(agentWakeupRequests.id, fx.wakeupRequestId));
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+      .where(eq(issues.id, fx.issueId));
+    return fx;
+  }
+  const reviewRecoveryRuns = async (agentId: string) =>
+    (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).filter((row) =>
+      (row.contextSnapshot as Record<string, unknown>)?.retryReason === "execution_review_participant_recovery");
+
+  it("MER-418 admits a sweep review recovery when nothing made it stale", async () => {
+    const { agentId, runId } = await seedFinishedReviewer();
+    const heartbeat = heartbeatService(db);
+    await recoveryService(db, { enqueueWakeup: (target, opts) => heartbeat.wakeup(target, opts) })
+      .reconcileStrandedAssignedIssues();
+    await waitForHeartbeatIdle(db, 8000);
+    const recoveries = await reviewRecoveryRuns(agentId);
+    expect(recoveries).toHaveLength(1);
+    expect(recoveries[0]).toMatchObject({ retryOfRunId: runId });
+  });
+
+  it("MER-418 skips a sweep review recovery made stale by a newer reviewer run, then recovers from that run", async () => {
+    const { companyId, agentId, issueId, runId } = await seedFinishedReviewer();
+    const heartbeat = heartbeatService(db);
+    let answerRunId: string | null = null;
+    await recoveryService(db, {
+      enqueueWakeup: async (target, opts) => {
+        // While the sweep's decision waits, a newer reviewer run (asking nothing) runs and releases.
+        const commentId = randomUUID();
+        await db.insert(issueComments).values({ id: commentId, companyId, issueId,
+          authorType: "user", authorUserId: "responsible-user", body: "The answer arrived." });
+        const answer = await heartbeat.wakeup(agentId, {
+          source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: "responsible-user",
+          payload: { issueId, commentId },
+          contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented",
+            wakeCommentId: commentId, commentId, source: "issue.comment" },
+        });
+        answerRunId = answer!.id;
+        await waitForRunToSettle(heartbeat, answer!.id, 8000);
+        await waitForValue(async () => {
+          const issue = await db.select().from(issues).where(eq(issues.id, issueId)).then((rows) => rows[0]!);
+          return issue.executionRunId === null ? issue : null;
+        }, 8000);
+        return heartbeat.wakeup(target, opts);
+      },
+    }).reconcileStrandedAssignedIssues();
+    await waitForHeartbeatIdle(db, 8000);
+    expect(await reviewRecoveryRuns(agentId)).toHaveLength(0);
+    const skipped = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
+      .filter((row) => row.reason === "review_recovery_superseded");
+    expect(skipped).toHaveLength(1);
+    expect((skipped[0].payload as Record<string, any>).heartbeatSkip).toMatchObject({ retryOfRunId: runId, newerRunId: answerRunId });
+
+    // The next sweep sees the newer run as the latest and recovers from it.
+    await recoveryService(db, { enqueueWakeup: (target, opts) => heartbeat.wakeup(target, opts) })
+      .reconcileStrandedAssignedIssues();
+    await waitForHeartbeatIdle(db, 8000);
+    const recoveries = await reviewRecoveryRuns(agentId);
+    expect(recoveries).toHaveLength(1);
+    expect(recoveries[0]).toMatchObject({ retryOfRunId: answerRunId });
+  });
+
   // MER-418 (MER-373, 2026-10-08): the stranded-issue sweep queued a review
   // recovery in the instant between a card's answer and the answer's run, so
   // it was deferred behind that run. The answer run asked a new question and
