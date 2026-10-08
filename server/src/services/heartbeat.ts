@@ -17329,6 +17329,28 @@ export function heartbeatService(
       if (settlingOwner) return null;
     }
     if (issueId) {
+      // MER-370: one execution per agent per issue. An agent that is not the
+      // issue's assignee never takes the issue execution lock, so its wakes on
+      // one issue (a card addressed to it, and the comment that mentions it
+      // about that card) are queued as separate runs and, with free slots,
+      // started side by side as two full reviews. Leave this run queued while
+      // the same agent already has a running run on the same issue; the
+      // executor's finally block retries this agent when that run ends, and
+      // the claim then re-checks staleness against what that run decided.
+      // Runs on other issues still take the free slots.
+      const [sameIssueRunning] = await db.select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(
+          eq(heartbeatRuns.companyId, run.companyId),
+          eq(heartbeatRuns.agentId, run.agentId),
+          eq(heartbeatRuns.status, "running"),
+          ne(heartbeatRuns.id, run.id),
+          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+        ))
+        .limit(1);
+      if (sameIssueRunning) return null;
+    }
+    if (issueId) {
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(
         run.companyId,
         issueId,
