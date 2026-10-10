@@ -14,6 +14,7 @@ import {
   budgetIncidents,
   companyMemberships,
   costEvents,
+  agentWakeupRequests,
   heartbeatRuns,
   invites,
   issues as issuesTable,
@@ -47,6 +48,7 @@ import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
 import { documentService } from "./documents.js";
 import { heartbeatService } from "./heartbeat.js";
+import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { budgetService } from "./budgets.js";
 import { issueApprovalService } from "./issue-approvals.js";
 import { approvalService } from "./approvals.js";
@@ -1276,61 +1278,180 @@ export function buildHostServices(
 
   // MER-612: a human comment relayed by a plugin starts the assignee's parked
   // scheduled retry now, as the same person's board comment would. Without
-  // this, the comment's wake (below, in createComment) coalesces into the
-  // parked retry and the agent sits out the whole provider backoff.
+  // this, the comment's wake (in createComment) either coalesces into the
+  // parked retry or is deferred behind it, and the agent sits out the whole
+  // provider backoff.
   //
-  // The board's comment route reaches the same outcome by cancelling the
-  // retry and waking fresh (cancelScheduledRetrySupersededByComment). That is
-  // not ported: on this release cancelling a never-started legacy
-  // `scheduled_retry` run opens a `legacy_execution_requires_reconciliation`
-  // hold, and the comment's wake is then deferred behind that hold. Instead
-  // this brings the parked run's due time forward through
-  // `retryScheduledRetryNow` (the board's retry-now), so the same run, which
-  // now carries the comment, is promoted through the ordinary retry gate.
+  // The board's comment route reaches the outcome by cancelling the retry and
+  // waking fresh (cancelScheduledRetrySupersededByComment). That is not ported:
+  // on this release cancelling a never-started legacy `scheduled_retry` run
+  // opens a `legacy_execution_requires_reconciliation` hold, and the comment's
+  // wake is then deferred behind it. Instead the parked run's due time is
+  // brought forward and the ordinary due-retry promotion runs at once, so the
+  // same run (carrying the comment when the wake coalesced into it) goes
+  // through the ordinary retry gate. A wake that was deferred behind the run
+  // (a run carrying an interaction continuation never takes a merge) is
+  // released by Paperclip when that run ends, as for any deferred wake.
   //
-  // Narrow by design: only an in_progress issue, only the run the assignee's
-  // own comment wake was coalesced into, and only while that run is still
-  // the issue's parked retry. The ordinary retry gate still decides at
-  // promotion (budget, agent, ownership, issue state), exactly as when the
-  // backoff expires. Best effort: the comment is already committed, so a
-  // failure is logged and the run keeps its schedule (the behaviour before).
-  const promoteParkedRetryForHumanComment = async (input: {
-    issue: { id: string; companyId: string };
-    coalescedRunId: string;
+  // The decision and the bring-forward happen in one transaction under the
+  // issue row lock and the run row locks (the order the promoter takes them),
+  // so the run identity and the issue's `in_progress` status hold at the
+  // moment of the write: the run the wake coalesced into, else the
+  // assignee's only parked retry on the issue; never while another run holds
+  // the issue's execution; and not at all when the comment's wake was queued
+  // into, or coalesced with, a run that is not parked (that run delivers it).
+  // Every decision about an existing parked retry is
+  // recorded (`issue.scheduled_retry_retry_now`, source `plugin_human_comment`,
+  // with the reason and the status seen under the lock), and a brought-forward
+  // run gets a commit-ordered run event naming the comment. Best effort: the
+  // comment is already committed, so a failure is logged and the run keeps its
+  // schedule (the behaviour before).
+  const startParkedRetryForHumanComment = async (input: {
+    issueId: string;
+    companyId: string;
+    assigneeAgentId: string;
+    wokenRun: { id: string; status: string } | null;
     commentId: string;
     actorUserId: string;
   }): Promise<string | null> => {
-    try {
-      const retry = await issues.getCurrentScheduledRetry(input.issue.id);
-      if (
-        !retry
-        || retry.status !== "scheduled_retry"
-        || retry.runId !== input.coalescedRunId
-      ) {
-        return null;
-      }
-      const result = await heartbeat.retryScheduledRetryNow({
-        issueId: input.issue.id,
-        actor: { actorType: "user", actorId: input.actorUserId },
-      });
-      await logPluginActivity({
-        companyId: input.issue.companyId,
+    const log = (details: Record<string, unknown>) =>
+      logPluginActivity({
+        companyId: input.companyId,
         action: "issue.scheduled_retry_retry_now",
         entityType: "issue",
-        entityId: input.issue.id,
-        details: {
-          source: "plugin_human_comment",
-          commentId: input.commentId,
-          outcome: result.outcome,
-          message: result.message,
-          scheduledRetry: result.scheduledRetry,
-        },
+        entityId: input.issueId,
+        details: { source: "plugin_human_comment", commentId: input.commentId, ...details },
         actor: { actorUserId: input.actorUserId },
       });
-      return result.outcome;
+    try {
+      const now = new Date();
+      type Decision = {
+        outcome: "skipped" | "brought_forward";
+        reason?: string;
+        runId?: string;
+        issueStatus: string;
+        parkedRunIds: string[];
+      };
+      const decision = await db.transaction(async (tx): Promise<Decision | null> => {
+        const [locked] = await tx
+          .select({
+            status: issuesTable.status,
+            assigneeAgentId: issuesTable.assigneeAgentId,
+            executionRunId: issuesTable.executionRunId,
+          })
+          .from(issuesTable)
+          .where(and(eq(issuesTable.id, input.issueId), eq(issuesTable.companyId, input.companyId)))
+          .for("update");
+        if (!locked) return null;
+        const parked = await tx
+          .select()
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.companyId, input.companyId),
+              eq(heartbeatRuns.agentId, input.assigneeAgentId),
+              eq(heartbeatRuns.status, "scheduled_retry"),
+              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issueId}`,
+            ),
+          )
+          .orderBy(heartbeatRuns.id)
+          .for("update");
+        if (parked.length === 0) return null;
+        const seen = { issueStatus: locked.status, parkedRunIds: parked.map((row) => row.id) };
+        const woken = input.wokenRun;
+        if (woken && woken.status !== "scheduled_retry") {
+          // The comment rides a queued or running run that will deliver it.
+          return { outcome: "skipped", reason: "comment_delivered_by_run", runId: woken.id, ...seen };
+        }
+        const target = woken
+          ? parked.find((row) => row.id === woken.id) ?? null
+          : parked.length === 1 ? parked[0]! : null;
+        if (!target) {
+          return {
+            outcome: "skipped",
+            reason: woken ? "coalesced_run_no_longer_parked" : "ambiguous_parked_retries",
+            ...seen,
+          };
+        }
+        if (locked.assigneeAgentId !== input.assigneeAgentId) {
+          return { outcome: "skipped", reason: "assignee_changed", runId: target.id, ...seen };
+        }
+        if (locked.status !== "in_progress") {
+          return { outcome: "skipped", reason: "issue_not_in_progress", runId: target.id, ...seen };
+        }
+        if (locked.executionRunId && locked.executionRunId !== target.id) {
+          return { outcome: "skipped", reason: "execution_held_by_another_run", runId: target.id, ...seen };
+        }
+        const marks = {
+          scheduledRetryAt: now.toISOString(),
+          retryNowRequestedAt: now.toISOString(),
+          retryNowRequestedByActorType: "user",
+          retryNowRequestedByActorId: input.actorUserId,
+          retryNowSource: "plugin_human_comment",
+          retryNowCommentId: input.commentId,
+        };
+        await tx
+          .update(heartbeatRuns)
+          .set({
+            scheduledRetryAt: now,
+            contextSnapshot: { ...(target.contextSnapshot ?? {}), ...marks },
+            updatedAt: now,
+          })
+          .where(and(eq(heartbeatRuns.id, target.id), eq(heartbeatRuns.status, "scheduled_retry")));
+        if (target.wakeupRequestId) {
+          await tx
+            .update(agentWakeupRequests)
+            .set({
+              payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({
+                scheduledRetryAt: marks.scheduledRetryAt,
+                retryNowRequestedAt: marks.retryNowRequestedAt,
+              })}::jsonb`,
+              updatedAt: now,
+            })
+            .where(eq(agentWakeupRequests.id, target.wakeupRequestId));
+        }
+        await appendHeartbeatRunEvent(tx as unknown as Db, {
+          companyId: target.companyId,
+          runId: target.id,
+          agentId: target.agentId,
+          eventType: "lifecycle",
+          stream: "system",
+          level: "info",
+          message: "Scheduled retry was brought forward by a human comment",
+          payload: {
+            issueId: input.issueId,
+            commentId: input.commentId,
+            requestedByActorType: "user",
+            requestedByActorId: input.actorUserId,
+            humanCommentRetryNow: { issueStatusUnderLock: locked.status, runIdUnderLock: target.id },
+            scheduledRetryAttempt: target.scheduledRetryAttempt,
+            scheduledRetryReason: target.scheduledRetryReason,
+          },
+        });
+        return { outcome: "brought_forward", runId: target.id, ...seen };
+      });
+      if (!decision) return null;
+      if (decision.outcome !== "brought_forward") {
+        await log(decision);
+        return decision.outcome;
+      }
+      const promotion = await heartbeat.promoteDueScheduledRetries(new Date());
+      const [after] = await db
+        .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, decision.runId!));
+      const outcome = promotion.runIds.includes(decision.runId!)
+        ? "promoted"
+        : after?.status === "queued" || after?.status === "running"
+          ? "promoted_by_scheduler"
+          : after?.status === "scheduled_retry"
+            ? "due_awaiting_scheduler"
+            : "gate_suppressed";
+      await log({ ...decision, outcome, runStatusAfter: after?.status ?? null, runErrorCodeAfter: after?.errorCode ?? null });
+      return outcome;
     } catch (err) {
       logger.warn(
-        { err, issueId: input.issue.id, commentId: input.commentId, runId: input.coalescedRunId },
+        { err, issueId: input.issueId, commentId: input.commentId, runId: input.wokenRun?.id ?? null },
         "failed to start a parked scheduled retry for a plugin-relayed human comment; it keeps its schedule",
       );
       return null;
@@ -2770,7 +2891,7 @@ export function buildHostServices(
         // The one route outcome it does carry (MER-612): a human comment on
         // an in_progress issue whose assignee holds a parked scheduled retry
         // starts that run now instead of leaving it to its backoff (see
-        // promoteParkedRetryForHumanComment). A queued or running run is
+        // startParkedRetryForHumanComment). A queued or running run is
         // left alone, so stopping a live run stays a board-only interrupt.
         // An assignee-less or closed-status issue is a silent no-op,
         // matching the route's own guard.
@@ -2826,20 +2947,17 @@ export function buildHostServices(
               }, "failed to wake assignee on plugin-relayed human comment");
               return null;
             });
-            // MER-612: the wake coalesced into the assignee's parked retry;
-            // start that run now rather than at the end of its backoff.
-            if (
-              wokenRun
-              && wokenRun.status === "scheduled_retry"
-              && postCommentIssue.status === "in_progress"
-            ) {
-              await promoteParkedRetryForHumanComment({
-                issue: postCommentIssue,
-                coalescedRunId: wokenRun.id,
-                commentId: comment.id,
-                actorUserId: params.actorUserId,
-              });
-            }
+            // MER-612: if the assignee is parked on a scheduled retry for this
+            // issue, start that run now rather than at the end of its backoff
+            // (all checks are made again under the issue lock).
+            await startParkedRetryForHumanComment({
+              issueId: issue.id,
+              companyId,
+              assigneeAgentId,
+              wokenRun: wokenRun ? { id: wokenRun.id, status: wokenRun.status } : null,
+              commentId: comment.id,
+              actorUserId: params.actorUserId,
+            });
           }
         }
 

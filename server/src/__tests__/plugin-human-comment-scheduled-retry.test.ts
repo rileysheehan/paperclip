@@ -1,14 +1,17 @@
 // MER-612: a human comment relayed by a plugin (Mercury's agent bridge: Riley's
 // Telegram reply) must start the assignee's parked scheduled retry now, as his
-// board comment would, instead of coalescing into a retry that waits out a
-// provider backoff.
+// board comment would, instead of leaving it to its provider backoff.
 //
 // Live shape (MER-605, 2026-10-10): issue in_progress, its executionRunId is the
 // assignee's `scheduled_retry` run (reason transient_failure, ~2 h out), and the
 // bridge's `issue_commented` wake was stored `coalesced` into that run, which
-// then kept its schedule.
+// then kept its schedule. r2 adds Vasco's MER-613 adverse controls: competing
+// commits between the wake and the decision, a parked retry carrying an
+// interaction continuation (the reply is deferred, not coalesced), and the
+// outcome checker's exact SQL on these fixtures.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { createRequire } from "node:module";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -29,8 +32,13 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 
-// Fault injection for the retry-now step only; every other heartbeat call is real.
-const retryNowFault = vi.hoisted(() => ({ mode: "none" as "none" | "throw", calls: 0 }));
+// Hooks on the real heartbeat service: count/fail the due-retry promotion, and
+// commit competing writes right after the comment's wake (before the decision).
+const hooks = vi.hoisted(() => ({
+  promoteMode: "none" as "none" | "throw",
+  promoteCalls: 0,
+  afterWake: null as null | (() => Promise<void>),
+}));
 vi.mock("../services/heartbeat.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../services/heartbeat.js")>();
   return {
@@ -39,10 +47,19 @@ vi.mock("../services/heartbeat.js", async (importOriginal) => {
       const svc = actual.heartbeatService(...args);
       return {
         ...svc,
-        retryScheduledRetryNow: async (...retryArgs: Parameters<typeof svc.retryScheduledRetryNow>) => {
-          retryNowFault.calls += 1;
-          if (retryNowFault.mode === "throw") throw new Error("injected retry-now failure");
-          return svc.retryScheduledRetryNow(...retryArgs);
+        wakeup: async (...wakeArgs: Parameters<typeof svc.wakeup>) => {
+          const result = await svc.wakeup(...wakeArgs);
+          if (hooks.afterWake) {
+            const hook = hooks.afterWake;
+            hooks.afterWake = null;
+            await hook();
+          }
+          return result;
+        },
+        promoteDueScheduledRetries: async (...promoteArgs: Parameters<typeof svc.promoteDueScheduledRetries>) => {
+          hooks.promoteCalls += 1;
+          if (hooks.promoteMode === "throw") throw new Error("injected promotion failure");
+          return svc.promoteDueScheduledRetries(...promoteArgs);
         },
       };
     },
@@ -51,6 +68,7 @@ vi.mock("../services/heartbeat.js", async (importOriginal) => {
 
 const { buildHostServices } = await import("../services/plugin-host-services.js");
 const { heartbeatService } = await import("../services/heartbeat.js");
+const checker = createRequire(import.meta.url)("../../../.mer612-artifacts/mer612-bridge-retry-wakes.cjs");
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -83,8 +101,9 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
   }, 20_000);
 
   afterEach(async () => {
-    retryNowFault.mode = "none";
-    retryNowFault.calls = 0;
+    hooks.promoteMode = "none";
+    hooks.promoteCalls = 0;
+    hooks.afterWake = null;
     await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
     for (let attempt = 0; attempt < 5; attempt += 1) {
       await db.delete(heartbeatRunEvents);
@@ -129,14 +148,14 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
       permissions: {},
     });
-    await db.insert(heartbeatRuns).values({
+    const [busy] = await db.insert(heartbeatRuns).values({
       companyId,
       agentId,
       status: "running",
       invocationSource: "assignment",
       contextSnapshot: {},
-    });
-    return agentId;
+    }).returning();
+    return { agentId, busyRunId: busy!.id };
   }
 
   async function seedRetryRun(input: {
@@ -145,6 +164,7 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     issueId: string;
     status: "scheduled_retry" | "queued" | "running";
     dueInMs: number;
+    extraContext?: Record<string, unknown>;
   }) {
     const failedRunId = randomUUID();
     await db.insert(heartbeatRuns).values({
@@ -188,6 +208,7 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
         wakeReason: "transient_failure_retry",
         retryOfRunId: failedRunId,
         retryReason: "transient_failure",
+        ...(input.extraContext ?? {}),
       },
     });
     await db.update(agentWakeupRequests).set({ runId: retryRunId }).where(eq(agentWakeupRequests.id, retryWakeId));
@@ -199,6 +220,7 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     issueStatus?: string;
     retryStatus?: "scheduled_retry" | "queued" | "running";
     retryOwner?: "assignee" | "other";
+    extraContext?: Record<string, unknown>;
   } = {}) {
     const companyId = randomUUID();
     await db.insert(companies).values({
@@ -207,8 +229,8 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
       issuePrefix: issuePrefix(companyId),
       requireBoardApprovalForNewAgents: false,
     });
-    const agentId = await seedAgent(companyId, "Keely");
-    const otherAgentId = await seedAgent(companyId, "Marin");
+    const { agentId } = await seedAgent(companyId, "Keely");
+    const { agentId: otherAgentId, busyRunId: otherBusyRunId } = await seedAgent(companyId, "Marin");
     const humanUserId = randomUUID();
     await db.insert(companyMemberships).values({
       companyId,
@@ -233,6 +255,7 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
       issueId,
       status: input.retryStatus ?? "scheduled_retry",
       dueInMs: 2 * 60 * 60 * 1000,
+      extraContext: input.extraContext,
     });
     await db
       .update(issues)
@@ -251,8 +274,14 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
       undefined,
       { heartbeatRuntimeEnv: {} },
     );
-    return { companyId, agentId, otherAgentId, humanUserId, issueId, retryRunId, retryBefore: retryBefore!, services };
+    return { companyId, agentId, otherAgentId, otherBusyRunId, humanUserId, issueId, retryRunId, retryBefore: retryBefore!, services };
   }
+
+  const interactionContext = () => ({
+    interactionId: randomUUID(),
+    interactionStatus: "accepted",
+    interactionKind: "request_confirmation",
+  });
 
   async function run(runId: string) {
     const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -269,11 +298,19 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     return rows.find((row) => (row.payload as Record<string, unknown> | null)?.commentId === commentId);
   }
 
-  async function retryNowActivity(issueId: string) {
-    return db
+  async function decisions(issueId: string) {
+    const rows = await db
       .select()
       .from(activityLog)
       .where(and(eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.scheduled_retry_retry_now")));
+    return rows.map((row) => ({ actorType: row.actorType, ...(row.details as Record<string, any>) }));
+  }
+
+  async function forwardEvents(commentId: string) {
+    return db
+      .select()
+      .from(heartbeatRunEvents)
+      .where(sql`${heartbeatRunEvents.payload}->>'commentId' = ${commentId} and ${heartbeatRunEvents.payload} ? 'humanCommentRetryNow'`);
   }
 
   async function recoveryHolds() {
@@ -291,6 +328,11 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
   ) {
     expect(after.status).toBe(before.status);
     expect(after.scheduledRetryAt?.getTime()).toBe(before.scheduledRetryAt?.getTime());
+  }
+
+  async function checkerRows() {
+    const result = await db.execute(sql.raw(checker.QUERY.replace("$1::timestamptz", "'2026-01-01T00:00:00Z'::timestamptz")));
+    return (result as unknown as Array<Record<string, unknown>>).map((row) => ({ ...row }));
   }
 
   it("starts the parked retry now, carrying the comment, with no new run and no recovery hold", async () => {
@@ -316,17 +358,19 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     expect(promoted.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
     const ctx = promoted.contextSnapshot as Record<string, unknown>;
     expect(ctx.sourceCommentId ?? ctx.wakeCommentId ?? ctx.commentId).toBe(comment.id);
-    expect(ctx.retryNowRequestedByActorType).toBe("user");
-    expect(ctx.retryNowRequestedByActorId).toBe(humanUserId);
+    expect(ctx).toMatchObject({ retryNowRequestedByActorType: "user", retryNowRequestedByActorId: humanUserId, retryNowCommentId: comment.id });
 
     // The issue keeps its state; nothing needs reconciling.
     expect(await issueStatus(issueId)).toBe("in_progress");
     expect(await recoveryHolds()).toHaveLength(0);
 
-    const activity = await retryNowActivity(issueId);
-    expect(activity).toHaveLength(1);
-    expect(activity[0]!.actorType).toBe("plugin");
-    expect(activity[0]!.details).toMatchObject({ source: "plugin_human_comment", commentId: comment.id, outcome: "promoted" });
+    expect(await decisions(issueId)).toEqual([
+      expect.objectContaining({ actorType: "plugin", source: "plugin_human_comment", commentId: comment.id, outcome: "promoted", runId: retryRunId, issueStatus: "in_progress" }),
+    ]);
+    const events = await forwardEvents(comment.id);
+    expect(events).toHaveLength(1);
+    expect(events[0]!.runId).toBe(retryRunId);
+    expect((events[0]!.payload as any).humanCommentRetryNow).toEqual({ issueStatusUnderLock: "in_progress", runIdUnderLock: retryRunId });
   });
 
   it("pins why the board route's cancel-and-rewake is not ported: on this release it opens a reconciliation hold that parks the comment", async () => {
@@ -353,14 +397,118 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     expect((wake?.payload as Record<string, any>).executionWait?.recoveryActionId).toBe(holds[0]!.id);
   });
 
-  it("leaves a queued or running retry alone: stopping or restarting a live run stays the board's", async () => {
+  it("starts a parked retry that carries an interaction continuation; the reply, deferred behind it, is not merged", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry({ extraContext: interactionContext() });
+    const comment = await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    const wake = await commentWake(agentId, comment.id);
+    expect(wake?.status).toBe("deferred_issue_execution");
+    const promoted = await run(retryRunId);
+    expect(promoted.status).toBe("queued");
+    expect((promoted.contextSnapshot as any).sourceCommentId).toBeUndefined();
+    expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "promoted", runId: retryRunId, issueStatus: "in_progress" })]);
+    expect(await recoveryHolds()).toHaveLength(0);
+  });
+
+  it("starts an unlocked parked retry (no execution lock on the issue)", async () => {
+    const { companyId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expect((await run(retryRunId)).status).toBe("queued");
+  });
+
+  it("starts the run the comment coalesced into, not another parked retry of the same agent", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    const other = await seedRetryRun({ companyId, agentId, issueId, status: "scheduled_retry", dueInMs: 30 * 60 * 1000 });
+    const otherBefore = await run(other);
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expect((await run(retryRunId)).status).toBe("queued");
+    expectStillParked(await run(other), otherBefore);
+  });
+
+  it("race: a retry committed after the wake cannot redirect the start", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    let other = "";
+    hooks.afterWake = async () => {
+      other = await seedRetryRun({ companyId, agentId, issueId, status: "scheduled_retry", dueInMs: 4 * 60 * 60 * 1000 });
+    };
+    const comment = await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expect(other).not.toBe("");
+    expect((await run(retryRunId)).status).toBe("queued");
+    expect((await run(other)).status).toBe("scheduled_retry");
+    expect((await run(other)).scheduledRetryAt!.getTime()).toBeGreaterThan(Date.now() + 60 * 60 * 1000);
+    expect((await forwardEvents(comment.id)).map((e) => e.runId)).toEqual([retryRunId]);
+  });
+
+  it("race: an issue moved out of in_progress after the wake is not started", async () => {
+    const { companyId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry();
+    hooks.afterWake = async () => {
+      await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+    };
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expectStillParked(await run(retryRunId), retryBefore);
+    expect(hooks.promoteCalls).toBe(0);
+    expect(await decisions(issueId)).toEqual([
+      expect.objectContaining({ outcome: "skipped", reason: "issue_not_in_progress", issueStatus: "in_review", runId: retryRunId }),
+    ]);
+  });
+
+  it("race: an assignee change after the wake is not started", async () => {
+    const { companyId, otherAgentId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry();
+    hooks.afterWake = async () => {
+      await db.update(issues).set({ assigneeAgentId: otherAgentId }).where(eq(issues.id, issueId));
+    };
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expectStillParked(await run(retryRunId), retryBefore);
+    expect(hooks.promoteCalls).toBe(0);
+    expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", reason: "assignee_changed" })]);
+  });
+
+  it("race: another run taking the issue's execution after the wake blocks the start", async () => {
+    const { companyId, humanUserId, issueId, retryRunId, retryBefore, otherBusyRunId, services } = await seedParkedRetry();
+    hooks.afterWake = async () => {
+      await db.update(issues).set({ executionRunId: otherBusyRunId }).where(eq(issues.id, issueId));
+    };
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expectStillParked(await run(retryRunId), retryBefore);
+    expect(hooks.promoteCalls).toBe(0);
+    expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", reason: "execution_held_by_another_run" })]);
+  });
+
+  it("refuses to choose between parked retries when the reply did not coalesce into one", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry({ extraContext: interactionContext() });
+    const other = await seedRetryRun({ companyId, agentId, issueId, status: "scheduled_retry", dueInMs: 30 * 60 * 1000 });
+    const otherBefore = await run(other);
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expectStillParked(await run(retryRunId), retryBefore);
+    expectStillParked(await run(other), otherBefore);
+    expect(hooks.promoteCalls).toBe(0);
+    expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", reason: "ambiguous_parked_retries" })]);
+  });
+
+  it("refuses a run the reply coalesced into that is no longer parked under the lock", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    const other = await seedRetryRun({ companyId, agentId, issueId, status: "scheduled_retry", dueInMs: 30 * 60 * 1000 });
+    const otherBefore = await run(other);
+    hooks.afterWake = async () => {
+      await db.update(heartbeatRuns).set({ status: "queued" }).where(eq(heartbeatRuns.id, retryRunId));
+    };
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expect(hooks.promoteCalls).toBe(0);
+    expectStillParked(await run(other), otherBefore);
+    expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", reason: "coalesced_run_no_longer_parked" })]);
+  });
+
+  it("leaves a queued or running retry alone (the comment rides it): stopping or restarting a live run stays the board's", async () => {
     for (const retryStatus of ["queued", "running"] as const) {
-      const { companyId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry({ retryStatus });
+      const { companyId, agentId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry({ retryStatus });
+      // A second, parked retry exists too: the comment must not start it.
+      const parked = await seedRetryRun({ companyId, agentId, issueId, status: "scheduled_retry", dueInMs: 30 * 60 * 1000 });
+      const parkedBefore = await run(parked);
       await services.issues.createComment({ issueId, companyId, body: "Any news?", actorUserId: humanUserId });
       expectStillParked(await run(retryRunId), retryBefore);
-      expect(await issueStatus(issueId)).toBe("in_progress");
-      expect(await retryNowActivity(issueId)).toHaveLength(0);
-      expect(retryNowFault.calls).toBe(0);
+      expectStillParked(await run(parked), parkedBefore);
+      expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", reason: "comment_delivered_by_run", issueStatus: "in_progress" })]);
+      expect(hooks.promoteCalls).toBe(0);
       await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, retryRunId));
     }
   });
@@ -371,19 +519,19 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     // Paperclip's own wake admission retires the previous owner's execution
     // (unchanged by MER-612, same on the base); it is never promoted for them.
     expect((await run(retryRunId)).status).not.toBe("queued");
-    expect(await retryNowActivity(issueId)).toHaveLength(0);
-    expect(retryNowFault.calls).toBe(0);
+    expect(await decisions(issueId)).toEqual([]);
+    expect(hooks.promoteCalls).toBe(0);
   });
 
-  it("leaves the retry alone when the issue is not in_progress (route parity)", async () => {
+  it("records, and does not start, a parked retry on an issue that is not in_progress", async () => {
     for (const status of ["in_review", "blocked", "todo"]) {
       const { companyId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry({ issueStatus: status });
       await services.issues.createComment({ issueId, companyId, body: "Any news?", actorUserId: humanUserId });
       expectStillParked(await run(retryRunId), retryBefore);
       expect(await issueStatus(issueId)).toBe(status);
-      expect(await retryNowActivity(issueId)).toHaveLength(0);
+      expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", reason: "issue_not_in_progress", issueStatus: status })]);
     }
-    expect(retryNowFault.calls).toBe(0);
+    expect(hooks.promoteCalls).toBe(0);
   });
 
   it("does nothing for an agent-attributed plugin comment", async () => {
@@ -391,22 +539,29 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     const comment = await services.issues.createComment({ issueId, companyId, body: "status note", authorAgentId: agentId });
     expect(comment.authorAgentId).toBe(agentId);
     expectStillParked(await run(retryRunId), retryBefore);
-    expect(await retryNowActivity(issueId)).toHaveLength(0);
-    expect(retryNowFault.calls).toBe(0);
+    expect(await decisions(issueId)).toEqual([]);
+    expect(hooks.promoteCalls).toBe(0);
   });
 
-  it("refuses when the coalesced run is not the issue's current scheduled retry (two parked retries)", async () => {
-    const { companyId, agentId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry();
-    // A second parked retry of the same agent on the issue, due sooner, so the
-    // issue's current scheduled retry is not the run the comment coalesced into.
-    const sooner = await seedRetryRun({ companyId, agentId, issueId, status: "scheduled_retry", dueInMs: 30 * 60 * 1000 });
-    const soonerBefore = await run(sooner);
-    const comment = await services.issues.createComment({ issueId, companyId, body: "Try again", actorUserId: humanUserId });
-    expect((await commentWake(agentId, comment.id))?.runId).toBe(retryRunId);
+  it("viewers and suspended members cannot comment, so cannot start anything", async () => {
+    const { companyId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry();
+    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(eq(companyMemberships.principalId, humanUserId));
+    await expect(services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId })).rejects.toThrow("viewer");
+    await db.update(companyMemberships).set({ membershipRole: "owner", status: "suspended" }).where(eq(companyMemberships.principalId, humanUserId));
+    await expect(services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId })).rejects.toThrow("not an active");
     expectStillParked(await run(retryRunId), retryBefore);
-    expectStillParked(await run(sooner), soonerBefore);
-    expect(await retryNowActivity(issueId)).toHaveLength(0);
-    expect(retryNowFault.calls).toBe(0);
+    expect(hooks.promoteCalls).toBe(0);
+  });
+
+  it("the ordinary retry gate still decides at promotion (a paused agent is suppressed)", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    hooks.afterWake = async () => {
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    };
+    const comment = await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    expect(comment.authorUserId).toBe(humanUserId);
+    expect((await run(retryRunId)).status).toBe("cancelled");
+    expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "gate_suppressed", runId: retryRunId })]);
   });
 
   it("keeps an in_progress issue with no scheduled retry as it was", async () => {
@@ -415,20 +570,59 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     const comment = await services.issues.createComment({ issueId, companyId, body: "Thanks", actorUserId: humanUserId });
     expect(await issueStatus(issueId)).toBe("in_progress");
-    expect(await retryNowActivity(issueId)).toHaveLength(0);
-    expect(retryNowFault.calls).toBe(0);
+    expect(await decisions(issueId)).toEqual([]);
+    expect(hooks.promoteCalls).toBe(0);
     expect((await commentWake(agentId, comment.id))?.status).toBe("queued");
   });
 
-  it("keeps the comment and the coalesced wake when starting the retry fails", async () => {
-    const { companyId, agentId, humanUserId, issueId, retryRunId, retryBefore, services } = await seedParkedRetry();
-    retryNowFault.mode = "throw";
+  it("keeps the comment when the promotion fails; the run is left due for the scheduler", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    hooks.promoteMode = "throw";
     const comment = await services.issues.createComment({ issueId, companyId, body: "Try again", actorUserId: humanUserId });
     expect(comment).toMatchObject({ authorUserId: humanUserId, body: "Try again" });
-    expect(retryNowFault.calls).toBe(1);
-    expectStillParked(await run(retryRunId), retryBefore);
+    expect(hooks.promoteCalls).toBe(1);
+    const after = await run(retryRunId);
+    expect(after.status).toBe("scheduled_retry");
+    expect(after.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
     expect(await issueStatus(issueId)).toBe("in_progress");
-    expect(await retryNowActivity(issueId)).toHaveLength(0);
     expect((await commentWake(agentId, comment.id))?.runId).toBe(retryRunId);
+    expect(await forwardEvents(comment.id)).toHaveLength(1);
+  });
+
+  it("checker (exact SQL): deliberate exclusions are listed, not flagged; a deferred interaction reply is in scope", async () => {
+    for (const status of ["in_review", "blocked", "todo"]) {
+      const { companyId, humanUserId, issueId, services } = await seedParkedRetry({ issueStatus: status });
+      await services.issues.createComment({ issueId, companyId, body: "Any news?", actorUserId: humanUserId });
+    }
+    const deferred = await seedParkedRetry({ extraContext: interactionContext() });
+    const deferredComment = await deferred.services.issues.createComment({
+      issueId: deferred.issueId, companyId: deferred.companyId, body: "try", actorUserId: deferred.humanUserId,
+    });
+    const rows = await checkerRows();
+    const sixMinLater = (row: Record<string, unknown>) => new Date(row.wake_at as string).getTime() + 6 * 60 * 1000;
+    const classified = rows.map((row) => [row.comment_id, checker.classify(row, sixMinLater(row), 5 * 60 * 1000, 60 * 60 * 1000)]);
+    const byKind = (kind: string) => classified.filter(([, c]) => c && c[0] === kind);
+    expect(byKind("excluded")).toHaveLength(3);
+    expect(byKind("excluded").map(([, c]) => c[1].decision.issueStatusUnderLock).sort()).toEqual(["blocked", "in_review", "todo"]);
+    const deferredRow = classified.find(([id]) => id === deferredComment.id);
+    expect(deferredRow?.[1]?.[0]).toBe("capacity_wait"); // brought forward; the saturated agent has not started it
+    expect(deferredRow?.[1]?.[1]).toMatchObject({ wakeStatus: "deferred_issue_execution", broughtForward: true });
+    const report = checker.report(rows, Date.now() + 6 * 60 * 1000, 5 * 60 * 1000, 60 * 60 * 1000, "2026-01-01T00:00:00Z");
+    expect(report.flagged).toBe(0);
+  });
+
+  it("checker (exact SQL): a reply the fix never decided on is flagged; one started within grace is served", async () => {
+    const { companyId, agentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    hooks.promoteMode = "throw";
+    const comment = await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    // Drop the fix's own evidence: this is what a pre-install reply looks like.
+    await db.delete(heartbeatRunEvents).where(sql`${heartbeatRunEvents.payload}->>'commentId' = ${comment.id}`);
+    let row = (await checkerRows()).find((r) => r.comment_id === comment.id)!;
+    const t = new Date(row.wake_at as string).getTime();
+    expect(checker.classify(row, t + 6 * 60 * 1000, 5 * 60 * 1000, 60 * 60 * 1000)[0]).toBe("unjudged");
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(t + 30_000) }).where(eq(heartbeatRuns.id, retryRunId));
+    row = (await checkerRows()).find((r) => r.comment_id === comment.id)!;
+    expect(checker.classify(row, t + 6 * 60 * 1000, 5 * 60 * 1000, 60 * 60 * 1000)[0]).toBe("served");
+    expect(agentId).toBeTruthy();
   });
 });
