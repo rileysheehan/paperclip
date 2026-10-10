@@ -513,6 +513,23 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     }
   });
 
+  it("never starts another agent's unlocked parked retry on the issue", async () => {
+    const { companyId, agentId, otherAgentId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry();
+    // The assignee has no parked retry; the previous owner still has one, unlocked.
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, retryRunId));
+    await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+    const foreign = await seedRetryRun({ companyId, agentId: otherAgentId, issueId, status: "scheduled_retry", dueInMs: 30 * 60 * 1000 });
+    const foreignBefore = await run(foreign);
+    await services.issues.createComment({ issueId, companyId, body: "try", actorUserId: humanUserId });
+    // Paperclip's own admission retires the previous owner's run before the
+    // decision (as in the reassigned case below); it is never started for them.
+    expect((await run(foreign)).status).not.toBe("queued");
+    expect((await run(foreign)).scheduledRetryAt?.getTime()).toBe(foreignBefore.scheduledRetryAt?.getTime());
+    expect(await decisions(issueId)).toEqual([]);
+    expect(hooks.promoteCalls).toBe(0);
+    expect(agentId).not.toBe(otherAgentId);
+  });
+
   it("leaves a retry owned by another agent alone (the issue was reassigned)", async () => {
     const { companyId, humanUserId, issueId, retryRunId, services } = await seedParkedRetry({ retryOwner: "other" });
     await services.issues.createComment({ issueId, companyId, body: "Any news?", actorUserId: humanUserId });
