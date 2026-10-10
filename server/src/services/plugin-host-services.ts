@@ -1071,6 +1071,69 @@ export function buildHostServices(
     });
   };
 
+  // MER-612: a human comment relayed by a plugin starts the assignee's parked
+  // scheduled retry now, as the same person's board comment would. Without
+  // this, the comment's wake (below, in createComment) coalesces into the
+  // parked retry and the agent sits out the whole provider backoff.
+  //
+  // The board's comment route reaches the same outcome by cancelling the
+  // retry and waking fresh (cancelScheduledRetrySupersededByComment). That is
+  // not ported: on this release cancelling a never-started legacy
+  // `scheduled_retry` run opens a `legacy_execution_requires_reconciliation`
+  // hold, and the comment's wake is then deferred behind that hold. Instead
+  // this brings the parked run's due time forward through
+  // `retryScheduledRetryNow` (the board's retry-now), so the same run, which
+  // now carries the comment, is promoted through the ordinary retry gate.
+  //
+  // Narrow by design: only an in_progress issue, only the run the assignee's
+  // own comment wake was coalesced into, and only while that run is still
+  // the issue's parked retry. The ordinary retry gate still decides at
+  // promotion (budget, agent, ownership, issue state), exactly as when the
+  // backoff expires. Best effort: the comment is already committed, so a
+  // failure is logged and the run keeps its schedule (the behaviour before).
+  const promoteParkedRetryForHumanComment = async (input: {
+    issue: { id: string; companyId: string };
+    coalescedRunId: string;
+    commentId: string;
+    actorUserId: string;
+  }): Promise<string | null> => {
+    try {
+      const retry = await issues.getCurrentScheduledRetry(input.issue.id);
+      if (
+        !retry
+        || retry.status !== "scheduled_retry"
+        || retry.runId !== input.coalescedRunId
+      ) {
+        return null;
+      }
+      const result = await heartbeat.retryScheduledRetryNow({
+        issueId: input.issue.id,
+        actor: { actorType: "user", actorId: input.actorUserId },
+      });
+      await logPluginActivity({
+        companyId: input.issue.companyId,
+        action: "issue.scheduled_retry_retry_now",
+        entityType: "issue",
+        entityId: input.issue.id,
+        details: {
+          source: "plugin_human_comment",
+          commentId: input.commentId,
+          outcome: result.outcome,
+          message: result.message,
+          scheduledRetry: result.scheduledRetry,
+        },
+        actor: { actorUserId: input.actorUserId },
+      });
+      return result.outcome;
+    } catch (err) {
+      logger.warn(
+        { err, issueId: input.issue.id, commentId: input.commentId, runId: input.coalescedRunId },
+        "failed to start a parked scheduled retry for a plugin-relayed human comment; it keeps its schedule",
+      );
+      return null;
+    }
+  };
+
   const collectIssueSubtreeIds = async (companyId: string, rootIssueId: string) => {
     const seen = new Set<string>([rootIssueId]);
     let frontier = [rootIssueId];
@@ -2407,10 +2470,14 @@ export function buildHostServices(
         // assignee" behavior a board user's comment gets in the web app
         // (routes/issues.ts's addComment route) — a plugin's own
         // agent-attributed comments never do this. Deliberately narrower
-        // than the HTTP route: no reopen/resume/interrupt/scheduled-retry
-        // handling here, just the core wake. An assignee-less or
-        // closed-status issue is a silent no-op, matching the route's own
-        // guard.
+        // than the HTTP route: no reopen/resume/interrupt handling here.
+        // The one route outcome it does carry (MER-612): a human comment on
+        // an in_progress issue whose assignee holds a parked scheduled retry
+        // starts that run now instead of leaving it to its backoff (see
+        // promoteParkedRetryForHumanComment). A queued or running run is
+        // left alone, so stopping a live run stays a board-only interrupt.
+        // An assignee-less or closed-status issue is a silent no-op,
+        // matching the route's own guard.
         //
         // The guard re-fetches the issue instead of trusting the pre-insert
         // `issue` snapshot: a concurrent close/unassign/reassign landing
@@ -2435,7 +2502,8 @@ export function buildHostServices(
             && postCommentIssue.status !== "done"
             && postCommentIssue.status !== "cancelled"
           ) {
-            await heartbeat.wakeup(postCommentIssue.assigneeAgentId, {
+            const assigneeAgentId = postCommentIssue.assigneeAgentId;
+            const wokenRun = await heartbeat.wakeup(assigneeAgentId, {
               source: "automation",
               triggerDetail: "system",
               reason: "issue_commented",
@@ -2453,12 +2521,29 @@ export function buildHostServices(
                 wakeReason: "issue_commented",
                 source: `plugin:${pluginKey}`,
               },
-            }).catch((err) => logger.warn({
-              err,
-              issueId: issue.id,
-              commentId: comment.id,
-              agentId: postCommentIssue.assigneeAgentId,
-            }, "failed to wake assignee on plugin-relayed human comment"));
+            }).catch((err) => {
+              logger.warn({
+                err,
+                issueId: issue.id,
+                commentId: comment.id,
+                agentId: assigneeAgentId,
+              }, "failed to wake assignee on plugin-relayed human comment");
+              return null;
+            });
+            // MER-612: the wake coalesced into the assignee's parked retry;
+            // start that run now rather than at the end of its backoff.
+            if (
+              wokenRun
+              && wokenRun.status === "scheduled_retry"
+              && postCommentIssue.status === "in_progress"
+            ) {
+              await promoteParkedRetryForHumanComment({
+                issue: postCommentIssue,
+                coalescedRunId: wokenRun.id,
+                commentId: comment.id,
+                actorUserId: params.actorUserId,
+              });
+            }
           }
         }
 
