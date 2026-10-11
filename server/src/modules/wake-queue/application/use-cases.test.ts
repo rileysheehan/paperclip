@@ -122,6 +122,10 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
     hasExistingExecutionPath: vi.fn(async () => false),
     hasExplicitBlockerPath: vi.fn(async () => false),
     hasPendingWakeInteraction: vi.fn(async () => false),
+    getInteractionReplayFacts: vi.fn(async (input: Parameters<WakeQueueTransaction["getInteractionReplayFacts"]>[0]) => ({
+      candidate: input.candidate, finishingRun: input.finishingRun, issue: input.issue,
+      interaction: null, companionCommentIds: [], carriedComments: [], finishingRunCommentCount: 0,
+    })),
     isAutomaticRecoverySuppressedByPauseHold: vi.fn(async () => false),
     isImmediateRecoverySourceBlocked: vi.fn(async () => false),
     queueReviewParticipantRecoveryRun: vi.fn(async () => runSummary("review-recovery")),
@@ -1294,5 +1298,106 @@ describe("admitWakeBehindIssueExecution", () => {
     expect(writer.coalesceIntoActiveExecutionRun).not.toHaveBeenCalled();
     expect(writer.mergeIntoExistingDeferredWake).not.toHaveBeenCalled();
     expect(writer.insertNewDeferredWake).not.toHaveBeenCalled();
+  });
+});
+
+// MER-646: an agent reviewer's resolution wake queued behind the run its own review comment woke.
+describe("releaseIssueExecution: interaction outcome already applied", () => {
+  const OWNER = "finishing-agent";
+  const REVIEWER = "reviewer-agent";
+  const CARD = "card-1";
+  const RESULT = { outcome: "accepted", version: 1 };
+  const ownerRun: RunSnapshot = {
+    ...RUN,
+    id: "owner-run",
+    agentId: OWNER,
+    status: "succeeded",
+    contextSnapshot: {
+      issueId: ISSUE.id, commentId: "review-comment", wakeCommentIds: ["review-comment"],
+      executionContinuation: {
+        originCommentIds: ["review-comment"],
+        interactionOutcomes: [{ id: CARD, kind: "request_confirmation", status: "accepted", result: RESULT }],
+        messages: [{ id: "review-comment", updatedAt: "2026-10-10T20:00:00.000Z", deleted: false }],
+      },
+    },
+  };
+  const resolutionWake = () => wakeCandidate({
+    id: "resolution-wake",
+    agentId: OWNER,
+    requestedByActorType: "agent",
+    requestedByActorId: REVIEWER,
+    preservesIndependentContinuation: true,
+    payload: { issueId: ISSUE.id, interactionId: CARD, interactionKind: "request_confirmation",
+      interactionStatus: "accepted", sourceCommentId: null, sourceRunId: "owner-older", mutation: "interaction" },
+    deferredContextSeed: { source: "issue.interaction.accept", issueId: ISSUE.id, taskId: ISSUE.id, taskKey: ISSUE.id,
+      wakeReason: "issue_commented", interactionId: CARD, interactionKind: "request_confirmation",
+      interactionStatus: "accepted", sourceCommentId: null, sourceRunId: "owner-older" },
+  });
+  const interaction = (overrides: Record<string, unknown> = {}) => ({
+    id: CARD, issueId: ISSUE.id, kind: "request_confirmation", status: "accepted", result: RESULT,
+    resolvedByAgentId: REVIEWER, resolvedByUserId: null, resolvedByRunId: "review-run", ...overrides,
+  });
+
+  async function drain(candidate: DeferredWakeCandidate, run: RunSnapshot, rows: {
+    interaction?: ReturnType<typeof interaction> | null; ownComments?: number;
+  } = {}) {
+    const queue = [candidate];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      getInteractionReplayFacts: vi.fn(async (input: Parameters<WakeQueueTransaction["getInteractionReplayFacts"]>[0]) => ({
+        candidate: input.candidate, finishingRun: input.finishingRun, issue: input.issue,
+        interaction: rows.interaction === undefined ? interaction() : rows.interaction,
+        companionCommentIds: ["review-comment"], carriedComments: [], finishingRunCommentCount: rows.ownComments ?? 1,
+      })),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, ISSUE, run),
+      recovery: createFakeRecovery(),
+    });
+    const result = await release({ companyId: RUN.companyId, runId: run.id, now: new Date() });
+    return { result, transaction };
+  }
+
+  it("cancels the replay with its evidence instead of starting a run", async () => {
+    const { result, transaction } = await drain(resolutionWake(), ownerRun);
+    expect(transaction.cancelDeferredWake).toHaveBeenCalledWith(expect.objectContaining({
+      wakeId: "resolution-wake",
+      reason: `Interaction outcome already applied: interaction ${CARD} was delivered to succeeded run owner-run`,
+    }));
+    expect(transaction.claimDeferredWakeForPromotion).not.toHaveBeenCalled();
+    expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+    expect(result.outcome.kind).not.toBe("promoted");
+  });
+
+  it("promotes it when a person resolved the card", async () => {
+    const { result, transaction } = await drain(resolutionWake(), ownerRun,
+      { interaction: interaction({ resolvedByAgentId: null, resolvedByUserId: "riley", resolvedByRunId: null }) });
+    expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the finishing run did not act on the issue", async () => {
+    const { result } = await drain(resolutionWake(), ownerRun, { ownComments: 0 });
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it.each(["failed", "cancelled", "timed_out"])("never reads replay facts behind a %s run", async (status) => {
+    const { result, transaction } = await drain(resolutionWake(), { ...ownerRun, status });
+    expect(transaction.getInteractionReplayFacts).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("never reads replay facts for a comment wake (reordered delivery keeps today's behaviour)", async () => {
+    const commentWake = wakeCandidate({ id: "comment-wake", agentId: OWNER, queuedCommentIds: [],
+      deferredContextSeed: { source: "issue.comment", commentId: "review-comment" }, deferredCommentIds: ["review-comment"] });
+    const { result, transaction } = await drain(commentWake, ownerRun);
+    expect(transaction.getInteractionReplayFacts).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("never reads replay facts behind another agent's run", async () => {
+    const { result, transaction } = await drain(resolutionWake(), { ...ownerRun, agentId: "someone-else" });
+    expect(transaction.getInteractionReplayFacts).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
   });
 });
