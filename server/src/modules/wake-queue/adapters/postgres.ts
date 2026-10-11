@@ -35,8 +35,10 @@ import {
   agentWakeupRequests,
   agents,
   chatActions,
+  documentRevisions,
   heartbeatRuns,
   issueComments,
+  issueDocuments,
   issueRecoveryActions,
   issueRelations,
   issueThreadInteractions,
@@ -754,6 +756,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             resolvedByUserId: issueThreadInteractions.resolvedByUserId,
             resolvedByRunId: issueThreadInteractions.resolvedByRunId,
             resolvedAt: issueThreadInteractions.resolvedAt,
+            addresseeAgentId: issueThreadInteractions.addresseeAgentId,
+            target: sql<unknown>`${issueThreadInteractions.payload} -> 'target'`,
           })
           .from(issueThreadInteractions)
           .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, interactionId)))
@@ -798,9 +802,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const finishingRunGates = await tx
         .select({
           id: issueThreadInteractions.id,
+          kind: issueThreadInteractions.kind,
           status: issueThreadInteractions.status,
           continuationPolicy: issueThreadInteractions.continuationPolicy,
           createdByAgentId: issueThreadInteractions.createdByAgentId,
+          addresseeAgentId: issueThreadInteractions.addresseeAgentId,
+          target: sql<unknown>`${issueThreadInteractions.payload} -> 'target'`,
           createdAt: issueThreadInteractions.createdAt,
         })
         .from(issueThreadInteractions)
@@ -809,18 +816,48 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           eq(issueThreadInteractions.issueId, issue.id),
           eq(issueThreadInteractions.sourceRunId, finishingRun.id),
         ))
-        .then((rows) => rows.map((row) => ({ ...row, createdAt: row.createdAt.toISOString() })));
+        .then((rows) => rows.map((row) => ({ ...row, target: row.target ?? null, createdAt: row.createdAt.toISOString() })));
+      // Every issue-document revision those targets name, as stored (issue + key + creation time). UUID-shaped
+      // ids only, so a malformed agent-supplied id is simply absent rather than an error.
+      const revisionIds = [interaction?.target, ...finishingRunGates.map((gate) => gate.target)]
+        .map((target) => (target && typeof target === "object" && !Array.isArray(target) ? target as Record<string, unknown> : {}))
+        .filter((target) => target.type === "issue_document")
+        .map((target) => readNonEmptyString(target.revisionId))
+        .filter((id): id is string => id !== null && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id));
+      const targetRevisions = revisionIds.length
+        ? await tx
+          .select({
+            revisionId: documentRevisions.id,
+            documentId: documentRevisions.documentId,
+            issueId: issueDocuments.issueId,
+            key: issueDocuments.key,
+            createdAt: documentRevisions.createdAt,
+          })
+          .from(documentRevisions)
+          .innerJoin(issueDocuments, and(
+            eq(issueDocuments.documentId, documentRevisions.documentId),
+            eq(issueDocuments.companyId, companyId),
+          ))
+          .where(and(eq(documentRevisions.companyId, companyId), inArray(documentRevisions.id, [...new Set(revisionIds)])))
+          .then((rows) => rows.map((row) => ({ ...row, createdAt: row.createdAt.toISOString() })))
+        : [];
       return {
         candidate,
         finishingRun,
         issue,
         interaction: interaction
-          ? { ...interaction, result: interaction.result ?? null, resolvedAt: interaction.resolvedAt?.toISOString() ?? null }
+          ? {
+            ...interaction,
+            result: interaction.result ?? null,
+            target: interaction.target ?? null,
+            resolvedAt: interaction.resolvedAt?.toISOString() ?? null,
+          }
           : null,
         companionCommentIds,
         carriedComments,
         finishingRunCommentCount: Number(finishingRunCommentCount),
         finishingRunGates,
+        targetRevisions,
       };
     },
 
