@@ -54,10 +54,16 @@ function facts(): InteractionReplayFacts {
     interaction: {
       id: CARD, issueId: ISSUE, kind: "request_confirmation", status: "rejected", result: RESULT,
       resolvedByAgentId: REVIEWER, resolvedByUserId: null, resolvedByRunId: REVIEW_RUN,
+      resolvedAt: "2026-10-10T18:00:01.630Z",
     },
     companionCommentIds: [REVIEW_COMMENT],
     carriedComments: [],
     finishingRunCommentCount: 1,
+    // The owner's run applied the verdict and handed the issue to its next gate.
+    finishingRunGates: [{
+      id: "next-card", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: OWNER,
+      createdAt: "2026-10-10T18:08:51.888Z",
+    }],
   };
 }
 
@@ -114,6 +120,44 @@ describe("decideInteractionReplay (MER-646)", () => {
       f.finishingRun.contextSnapshot = { ...f.finishingRun.contextSnapshot, commentId: "x", wakeCommentIds: ["x"],
         executionContinuation: { ...(f.finishingRun.contextSnapshot.executionContinuation as object), originCommentIds: ["x"] } };
     }, "not_triggered_by_companion"],
+    // Revision 2: inherited continuation origins are provenance, not this run's trigger.
+    ["a run woken by another comment that only inherited the review comment as an origin", (f) => {
+      f.finishingRun.contextSnapshot = { ...f.finishingRun.contextSnapshot, commentId: "x", wakeCommentId: "x", wakeCommentIds: ["x"] };
+    }, "not_triggered_by_companion"],
+    ["a run whose direct selectors name another comment but whose list still holds the review comment", (f) => {
+      f.finishingRun.contextSnapshot = { ...f.finishingRun.contextSnapshot, commentId: "x", wakeCommentId: "x",
+        wakeCommentIds: ["x", REVIEW_COMMENT] };
+    }, "not_triggered_by_companion"],
+    ["a run whose two direct selectors disagree", (f) => {
+      f.finishingRun.contextSnapshot = { ...f.finishingRun.contextSnapshot, wakeCommentId: "x" };
+    }, "not_triggered_by_companion"],
+    ["a run whose direct selectors disagree although its list holds both", (f) => {
+      f.finishingRun.contextSnapshot = { ...f.finishingRun.contextSnapshot, wakeCommentId: "x", wakeCommentIds: ["x", REVIEW_COMMENT] };
+    }, "not_triggered_by_companion"],
+    ["a run whose wake list omits its direct comment", (f) => {
+      f.finishingRun.contextSnapshot = { ...f.finishingRun.contextSnapshot, wakeCommentIds: ["x"] };
+    }, "not_triggered_by_companion"],
+    ["a run with no direct comment at all", (f) => {
+      const { commentId: _c, ...rest } = f.finishingRun.contextSnapshot;
+      f.finishingRun.contextSnapshot = { ...rest, wakeCommentIds: [REVIEW_COMMENT] };
+    }, "not_triggered_by_companion"],
+    // Revision 2: a successful comment is not application; only a newer pending gate of the owner's is.
+    ["a progress-only comment with no new gate", (f) => { f.finishingRunGates = []; }, "outcome_not_applied"],
+    ["a run that left the issue blocked", (f) => { f.issue.status = "blocked"; }, "outcome_not_applied"],
+    ["a run that left the issue in progress", (f) => { f.issue.status = "in_progress"; }, "outcome_not_applied"],
+    ["a run that left the issue todo", (f) => { f.issue.status = "todo"; }, "outcome_not_applied"],
+    ["a new gate already answered", (f) => { f.finishingRunGates[0].status = "accepted"; }, "outcome_not_applied"],
+    ["a new gate withdrawn", (f) => { f.finishingRunGates[0].status = "withdrawn"; }, "outcome_not_applied"],
+    ["a new gate that wakes only on accept", (f) => { f.finishingRunGates[0].continuationPolicy = "wake_assignee_on_accept"; }, "outcome_not_applied"],
+    ["a new gate that wakes no one", (f) => { f.finishingRunGates[0].continuationPolicy = "none"; }, "outcome_not_applied"],
+    ["a gate opened before the resolution", (f) => { f.finishingRunGates[0].createdAt = "2026-10-10T18:00:01.000Z"; }, "outcome_not_applied"],
+    ["a gate opened at the resolution instant", (f) => { f.finishingRunGates[0].createdAt = f.interaction!.resolvedAt!; }, "outcome_not_applied"],
+    ["a gate opened by another agent", (f) => { f.finishingRunGates[0].createdByAgentId = REVIEWER; }, "outcome_not_applied"],
+    ["a gate with no creating agent", (f) => { f.finishingRunGates[0].createdByAgentId = null; }, "outcome_not_applied"],
+    ["the resolved card itself as the gate", (f) => { f.finishingRunGates[0].id = CARD; }, "outcome_not_applied"],
+    ["an unreadable gate time", (f) => { f.finishingRunGates[0].createdAt = "later"; }, "outcome_not_applied"],
+    ["no recorded resolution time", (f) => { f.interaction!.resolvedAt = null; }, "outcome_not_applied"],
+    ["an unreadable resolution time", (f) => { f.interaction!.resolvedAt = "soon"; }, "outcome_not_applied"],
     ["a fresh comment coalesced into the wake", (f) => {
       f.candidate.payload.wakeCommentIds = ["fresh"]; f.carriedComments = [{ id: "fresh", updatedAt: "t", deleted: false }];
     }, "carried_comment_not_delivered"],
@@ -128,6 +172,21 @@ describe("decideInteractionReplay (MER-646)", () => {
     ["a carried comment that no longer exists", (f) => { f.candidate.deferredCommentIds = ["gone"]; }, "carried_comment_not_delivered"],
   ])("keeps %s", (_name, mutate, reason) => {
     expect(keepReason(mutate)).toBe(reason);
+  });
+
+  it("suppresses when one of several gates the run opened is a qualifying pending gate", () => {
+    const f = facts();
+    f.finishingRunGates = [
+      { id: "answered", status: "accepted", continuationPolicy: "wake_assignee", createdByAgentId: OWNER, createdAt: "2026-10-10T18:05:00.000Z" },
+      ...f.finishingRunGates,
+    ];
+    expect(decideInteractionReplay(f).kind).toBe("suppress");
+  });
+
+  it("does not read inherited origins at all: a direct trigger suppresses even when origins name something else", () => {
+    const f = facts();
+    (f.finishingRun.contextSnapshot.executionContinuation as { originCommentIds: string[] }).originCommentIds = ["older"];
+    expect(decideInteractionReplay(f).kind).toBe("suppress");
   });
 
   it("still suppresses when the wake carries only comments the run already received unchanged", () => {

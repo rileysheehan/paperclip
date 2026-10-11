@@ -6,9 +6,15 @@
 // resolution queue a wake for the assignee. The comment's run is dispatched
 // after the resolution, so its execution continuation already carries the
 // resolved outcome, and it is triggered by the reviewer's own comment. When
-// that run succeeds and acted on the issue, the interaction wake queued behind
-// it has nothing left to deliver: promoting it only starts a run that
-// re-reads state and records that the verdict was already applied.
+// that run succeeded and applied the outcome by handing the issue to a newer
+// gate of its own (a pending card it opened after the resolution, whose answer
+// wakes it again), the interaction wake queued behind it has nothing left to
+// deliver: promoting it only starts a run that re-reads state and records that
+// the verdict was already applied.
+//
+// Revision 2 (Vasco's review): the trigger must be the run's own direct wake
+// comment, never an inherited continuation origin, and a successful comment is
+// not proof of application; only the newer pending gate is.
 //
 // This file only decides from facts. The adapter reads the rows; nothing here
 // queries a database or reads the clock. Every unknown shape keeps the wake.
@@ -94,6 +100,8 @@ export type InteractionReplayFacts = {
     resolvedByAgentId: string | null;
     resolvedByUserId: string | null;
     resolvedByRunId: string | null;
+    /** ISO time the interaction was resolved, or null. */
+    resolvedAt: string | null;
   } | null;
   /** Live (not deleted) comments on this issue written by the interaction's resolving run and agent. */
   companionCommentIds: string[];
@@ -101,6 +109,15 @@ export type InteractionReplayFacts = {
   carriedComments: Array<{ id: string; updatedAt: string; deleted: boolean }>;
   /** Live comments on this issue written by the finishing run itself. */
   finishingRunCommentCount: number;
+  /** Interactions on this issue opened by the finishing run (`source_run_id`), in their current state. */
+  finishingRunGates: Array<{
+    id: string;
+    status: string;
+    continuationPolicy: string;
+    createdByAgentId: string | null;
+    /** ISO time. */
+    createdAt: string;
+  }>;
 };
 
 export type InteractionReplayKeepReason =
@@ -116,6 +133,7 @@ export type InteractionReplayKeepReason =
   | "finishing_run_not_succeeded"
   | "finishing_run_other_issue"
   | "finishing_run_did_not_act"
+  | "outcome_not_applied"
   | "outcome_not_delivered"
   | "not_triggered_by_companion"
   | "carried_comment_not_delivered";
@@ -162,14 +180,44 @@ export function interactionWakeCarriedCommentIds(candidate: InteractionReplayFac
   ];
 }
 
-/** Comment ids that woke the finishing run: its own wake context and its continuation's origins. */
-function finishingRunOriginCommentIds(context: Record<string, unknown>): Set<string> {
-  const envelope = object(context.executionContinuation);
-  return new Set([
-    ...[context.commentId, context.wakeCommentId].map(string).filter((id): id is string => id !== null),
-    ...strings(context.wakeCommentIds),
-    ...strings(envelope.originCommentIds),
-  ]);
+/**
+ * The finishing run was triggered by a companion comment only when its own direct wake names one: every scalar
+ * selector it carries (`commentId`, `wakeCommentId`) is a companion comment and, when it carries a
+ * `wakeCommentIds` list, that list holds the same comment. Continuation `originCommentIds` are deliberately not
+ * read: the producer inherits them from older source contexts, so they are provenance, not this run's trigger.
+ */
+export function triggeredByCompanion(context: Record<string, unknown>, companionCommentIds: string[]): boolean {
+  const companions = new Set(companionCommentIds);
+  const scalars = [context.commentId, context.wakeCommentId].map(string).filter((id): id is string => id !== null);
+  if (scalars.length === 0 || !scalars.every((id) => companions.has(id))) return false;
+  if (context.wakeCommentIds !== undefined && context.wakeCommentIds !== null) {
+    const listed = strings(context.wakeCommentIds);
+    if (!scalars.every((id) => listed.includes(id))) return false;
+  }
+  return true;
+}
+
+/**
+ * The outcome was applied when the finishing run handed the issue to a newer gate of its own: the issue is in
+ * review, and that run opened (as this owner) a card after the resolution which is still pending and wakes the
+ * owner on any answer. Then the old resolution has been consumed into the next decision; re-delivering it can
+ * only find the issue waiting on that newer card. A comment, a blocked or in-progress state, or a gate whose
+ * answer might not wake the owner is not proof, and keeps the wake.
+ */
+export function appliedByNewerGate(facts: InteractionReplayFacts): boolean {
+  const { issue, interaction, candidate } = facts;
+  if (!interaction?.resolvedAt || issue.status !== "in_review") return false;
+  const resolvedAt = Date.parse(interaction.resolvedAt);
+  if (!Number.isFinite(resolvedAt)) return false;
+  return facts.finishingRunGates.some((gate) => {
+    const createdAt = Date.parse(gate.createdAt);
+    return gate.id !== interaction.id &&
+      gate.status === "pending" &&
+      gate.continuationPolicy === "wake_assignee" &&
+      gate.createdByAgentId === candidate.agentId &&
+      Number.isFinite(createdAt) &&
+      createdAt > resolvedAt;
+  });
 }
 
 export function decideInteractionReplay(facts: InteractionReplayFacts): InteractionReplayDecision {
@@ -268,9 +316,11 @@ export function decideInteractionReplay(facts: InteractionReplayFacts): Interact
     return { kind: "keep", reason: "outcome_not_delivered" };
   }
 
-  const origins = finishingRunOriginCommentIds(finishingRun.contextSnapshot);
-  if (!facts.companionCommentIds.some((id) => origins.has(id))) {
+  if (!triggeredByCompanion(finishingRun.contextSnapshot, facts.companionCommentIds)) {
     return { kind: "keep", reason: "not_triggered_by_companion" };
+  }
+  if (!appliedByNewerGate(facts)) {
+    return { kind: "keep", reason: "outcome_not_applied" };
   }
 
   const deliveredMessages = Array.isArray(envelope.messages) ? envelope.messages.map(object) : [];
