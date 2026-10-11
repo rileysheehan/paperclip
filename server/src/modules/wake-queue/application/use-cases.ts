@@ -1,4 +1,5 @@
 import { enrichPromotedWakeContext } from "../domain/context.js";
+import { decideInteractionReplay } from "../domain/interaction-replay.js";
 import {
   decideQueuedCommentAction,
   decideReleaseRecovery,
@@ -246,6 +247,33 @@ async function runReleaseDrain(
         now: input.now,
       });
       continue;
+    }
+
+    // An agent reviewer's resolution and its review comment, written by the
+    // same run, each queue a wake for the assignee. When the comment's run
+    // already received the identical outcome, was triggered by that comment,
+    // acted on the issue and succeeded, the resolution wake behind it carries
+    // nothing new (MER-646). Every other shape keeps its wake.
+    if (
+      candidate.payload.mutation === "interaction" &&
+      run.status === "succeeded" &&
+      run.agentId === candidate.agentId
+    ) {
+      const replay = decideInteractionReplay(await ports.transaction.getInteractionReplayFacts({
+        companyId: run.companyId,
+        issue,
+        finishingRun: run,
+        candidate,
+      }));
+      if (replay.kind === "suppress") {
+        await ports.transaction.cancelDeferredWake({
+          companyId: run.companyId,
+          wakeId: candidate.id,
+          reason: `Interaction outcome already applied: interaction ${replay.interactionId} was delivered to succeeded run ${replay.appliedByRunId}`,
+          now: input.now,
+        });
+        continue;
+      }
     }
 
     const ordinaryTaskComment = !candidate.authorizedFailedChatRetry && candidate.payload.mutation !== "interaction" &&
