@@ -1674,11 +1674,13 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
   // MER-646: the adapter's facts, end to end through the drain, on real rows.
   it.each([
     "applied", "person_resolved", "fresh_comment", "run_wrote_nothing", "other_trigger", "changed_result",
+    // Revision 2 (Vasco): inherited origin only, progress-only comment, answered gate, blocked issue.
+    "inherited_origin_only", "progress_only", "gate_answered", "left_blocked",
   ])("cancels an agent reviewer's resolution wake only when its outcome was already applied (%s)", async (scenario) => {
     const companyId = await seedCompany();
     const owner = await seedAgent({ companyId, name: "Owner" });
     const reviewer = await seedAgent({ companyId, name: "Reviewer" });
-    const issueId = await seedIssue({ companyId, assigneeAgentId: owner, status: "in_review" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: owner, status: scenario === "left_blocked" ? "blocked" : "in_review" });
     const reviewRunId = await seedRun({ companyId, agentId: reviewer, status: "succeeded", contextSnapshot: { issueId } });
     const [review] = await db.insert(issueComments).values({
       companyId, issueId, body: "Changes required.", authorAgentId: reviewer, createdByRunId: reviewRunId,
@@ -1688,15 +1690,16 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const personal = scenario === "person_resolved";
     const [card] = await db.insert(issueThreadInteractions).values({
       companyId, issueId, kind: "request_confirmation", status: "rejected", payload: { version: 1, prompt: "Review?" },
-      result, resolvedAt: new Date(),
+      result, resolvedAt: new Date(Date.now() - 60_000),
       resolvedByAgentId: personal ? null : reviewer, resolvedByRunId: personal ? null : reviewRunId,
       resolvedByUserId: personal ? "riley" : null,
     }).returning();
-    const trigger = scenario === "other_trigger" ? unrelated.id : review.id;
+    const trigger = scenario === "other_trigger" || scenario === "inherited_origin_only" ? unrelated.id : review.id;
+    const origin = scenario === "inherited_origin_only" ? review.id : trigger;
     const ownerRunId = await seedRun({ companyId, agentId: owner, status: "succeeded", contextSnapshot: {
       issueId, commentId: trigger, wakeCommentIds: [trigger],
       executionContinuation: {
-        originCommentIds: [trigger],
+        originCommentIds: [origin],
         interactionOutcomes: [{ id: card.id, kind: "request_confirmation", status: "rejected",
           result: scenario === "changed_result" ? { ...result, reason: "Earlier text." } : result }],
         messages: [review, unrelated].map((row) => ({ id: row.id, updatedAt: row.updatedAt.toISOString(), deleted: false })),
@@ -1705,6 +1708,14 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     await db.update(issues).set({ executionRunId: ownerRunId }).where(eq(issues.id, issueId));
     if (scenario !== "run_wrote_nothing") {
       await db.insert(issueComments).values({ companyId, issueId, body: "Fixed.", authorAgentId: owner, createdByRunId: ownerRunId });
+    }
+    if (scenario !== "progress_only") {
+      // The owner's run applied the verdict by opening its next gate (pending, wakes it on any answer).
+      await db.insert(issueThreadInteractions).values({
+        companyId, issueId, kind: "request_confirmation", status: scenario === "gate_answered" ? "accepted" : "pending",
+        continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Corrected; review again?" },
+        createdByAgentId: owner, sourceRunId: ownerRunId, createdAt: new Date(),
+      });
     }
     const fresh = scenario === "fresh_comment"
       ? (await db.insert(issueComments).values({ companyId, issueId, body: "One more thing.", authorUserId: "riley" }).returning())[0]
