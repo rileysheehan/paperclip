@@ -126,7 +126,7 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
     hasExplicitBlockerPath: vi.fn(async () => false),
     getInteractionReplayFacts: vi.fn(async (input: Parameters<WakeQueueTransaction["getInteractionReplayFacts"]>[0]) => ({
       candidate: input.candidate, finishingRun: input.finishingRun, issue: input.issue,
-      interaction: null, companionCommentIds: [], carriedComments: [], finishingRunCommentCount: 0,
+      interaction: null, companionCommentIds: [], carriedComments: [], finishingRunCommentCount: 0, finishingRunGates: [],
     })),
     isAutomaticRecoverySuppressedByPauseHold: vi.fn(async () => false),
     isImmediateRecoverySourceBlocked: vi.fn(async () => false),
@@ -1575,11 +1575,15 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
   });
   const interaction = (overrides: Record<string, unknown> = {}) => ({
     id: CARD, issueId: ISSUE.id, kind: "request_confirmation", status: "accepted", result: RESULT,
-    resolvedByAgentId: REVIEWER, resolvedByUserId: null, resolvedByRunId: "review-run", ...overrides,
+    resolvedByAgentId: REVIEWER, resolvedByUserId: null, resolvedByRunId: "review-run",
+    resolvedAt: "2026-10-10T19:59:00.000Z", ...overrides,
   });
+  const nextGate = { id: "next-card", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: OWNER,
+    createdAt: "2026-10-10T20:01:00.000Z" };
+  const inReview: IssueSnapshot = { ...ISSUE, status: "in_review", assigneeAgentId: OWNER };
 
   async function drain(candidate: DeferredWakeCandidate, run: RunSnapshot, rows: {
-    interaction?: ReturnType<typeof interaction> | null; ownComments?: number;
+    interaction?: ReturnType<typeof interaction> | null; ownComments?: number; gates?: typeof nextGate[]; issue?: IssueSnapshot;
   } = {}) {
     const queue = [candidate];
     const transaction = createFakeTransaction({
@@ -1588,10 +1592,11 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
         candidate: input.candidate, finishingRun: input.finishingRun, issue: input.issue,
         interaction: rows.interaction === undefined ? interaction() : rows.interaction,
         companionCommentIds: ["review-comment"], carriedComments: [], finishingRunCommentCount: rows.ownComments ?? 1,
+        finishingRunGates: rows.gates ?? [nextGate],
       })),
     });
     const release = createReleaseIssueExecution({
-      issueLock: createFakeIssueLock(createFakeHost(), transaction, ISSUE, run),
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, rows.issue ?? inReview, run),
       recovery: createFakeRecovery(),
     });
     const result = await release({ companyId: RUN.companyId, runId: run.id, now: new Date() });
@@ -1618,6 +1623,23 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
 
   it("promotes it when the finishing run did not act on the issue", async () => {
     const { result } = await drain(resolutionWake(), ownerRun, { ownComments: 0 });
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the finishing run only commented progress and opened no new gate (revision 2)", async () => {
+    const { result, transaction } = await drain(resolutionWake(), ownerRun, { gates: [] });
+    expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the finishing run left the issue blocked (revision 2)", async () => {
+    const { result } = await drain(resolutionWake(), ownerRun, { issue: { ...inReview, status: "blocked" } });
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the finishing run was woken by another comment that only inherited the review origin (revision 2)", async () => {
+    const run = { ...ownerRun, contextSnapshot: { ...ownerRun.contextSnapshot, commentId: "other-comment", wakeCommentIds: ["other-comment"] } };
+    const { result } = await drain(resolutionWake(), run);
     expect(result.outcome.kind).toBe("promoted");
   });
 
