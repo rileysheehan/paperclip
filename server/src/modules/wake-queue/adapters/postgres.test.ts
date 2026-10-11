@@ -19,6 +19,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueRecoveryActions,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
   subscribeDatabaseWork,
@@ -69,6 +70,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
 
   afterEach(async () => {
     await db.delete(activityLog);
+    await db.delete(issueThreadInteractions);
     await db.delete(issueComments);
     await db.delete(heartbeatRunEvents);
     await db.delete(environmentLeases);
@@ -1667,6 +1669,76 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     // executionRunId already pointed at the retry, not the finishing run, so it must survive.
     expect(issueRow?.executionRunId).toBe(retryRunId);
     expect(issueRow?.checkoutRunId).toBeNull();
+  });
+
+  // MER-646: the adapter's facts, end to end through the drain, on real rows.
+  it.each([
+    "applied", "person_resolved", "fresh_comment", "run_wrote_nothing", "other_trigger", "changed_result",
+  ])("cancels an agent reviewer's resolution wake only when its outcome was already applied (%s)", async (scenario) => {
+    const companyId = await seedCompany();
+    const owner = await seedAgent({ companyId, name: "Owner" });
+    const reviewer = await seedAgent({ companyId, name: "Reviewer" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: owner, status: "in_review" });
+    const reviewRunId = await seedRun({ companyId, agentId: reviewer, status: "succeeded", contextSnapshot: { issueId } });
+    const [review] = await db.insert(issueComments).values({
+      companyId, issueId, body: "Changes required.", authorAgentId: reviewer, createdByRunId: reviewRunId,
+    }).returning();
+    const [unrelated] = await db.insert(issueComments).values({ companyId, issueId, body: "Other note.", authorAgentId: reviewer }).returning();
+    const result = { version: 1 as const, outcome: "rejected" as const, reason: "Two probes fail." };
+    const personal = scenario === "person_resolved";
+    const [card] = await db.insert(issueThreadInteractions).values({
+      companyId, issueId, kind: "request_confirmation", status: "rejected", payload: { version: 1, prompt: "Review?" },
+      result, resolvedAt: new Date(),
+      resolvedByAgentId: personal ? null : reviewer, resolvedByRunId: personal ? null : reviewRunId,
+      resolvedByUserId: personal ? "riley" : null,
+    }).returning();
+    const trigger = scenario === "other_trigger" ? unrelated.id : review.id;
+    const ownerRunId = await seedRun({ companyId, agentId: owner, status: "succeeded", contextSnapshot: {
+      issueId, commentId: trigger, wakeCommentIds: [trigger],
+      executionContinuation: {
+        originCommentIds: [trigger],
+        interactionOutcomes: [{ id: card.id, kind: "request_confirmation", status: "rejected",
+          result: scenario === "changed_result" ? { ...result, reason: "Earlier text." } : result }],
+        messages: [review, unrelated].map((row) => ({ id: row.id, updatedAt: row.updatedAt.toISOString(), deleted: false })),
+      },
+    } });
+    await db.update(issues).set({ executionRunId: ownerRunId }).where(eq(issues.id, issueId));
+    if (scenario !== "run_wrote_nothing") {
+      await db.insert(issueComments).values({ companyId, issueId, body: "Fixed.", authorAgentId: owner, createdByRunId: ownerRunId });
+    }
+    const fresh = scenario === "fresh_comment"
+      ? (await db.insert(issueComments).values({ companyId, issueId, body: "One more thing.", authorUserId: "riley" }).returning())[0]
+      : null;
+    const message = { text: result.reason, source: "interaction_rejection", sessionId: card.id };
+    const seed = { source: "issue.interaction.reject", issueId, taskId: issueId, taskKey: issueId, wakeReason: "issue_commented",
+      interactionId: card.id, interactionKind: "request_confirmation", interactionStatus: "rejected", sourceCommentId: null,
+      sourceRunId: null, paperclipAgentMessage: message, ...(fresh ? { wakeCommentIds: [fresh.id] } : {}) };
+    const wakeId = await seedDeferredWake({ companyId, agentId: owner, issueId, requestedByActorType: personal ? "user" : "agent",
+      requestedByActorId: personal ? "riley" : reviewer, payload: {
+        interactionId: card.id, interactionKind: "request_confirmation", interactionStatus: "rejected", sourceCommentId: null,
+        sourceRunId: null, paperclipAgentMessage: message, mutation: "interaction", _paperclipWakeContext: seed,
+        ...(fresh ? { wakeCommentIds: [fresh.id] } : {}),
+      } });
+    const release = createReleaseIssueExecution({
+      issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: {
+        escalateStrandedAssignedIssue: async () => {},
+        escalateStrandedRecoveryIssueInPlace: async () => {},
+      },
+    });
+    const outcome = (await release({ companyId, runId: ownerRunId, now: new Date() })).outcome;
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    if (scenario === "applied") {
+      expect(outcome.kind).not.toBe("promoted");
+      expect(wake.status).toBe("cancelled");
+      expect(wake.error).toBe(`Interaction outcome already applied: interaction ${card.id} was delivered to succeeded run ${ownerRunId}`);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, wakeId))).toHaveLength(0);
+      const [kept] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+      expect(kept).toMatchObject({ status: "rejected", result });
+    } else {
+      expect(outcome.kind).toBe("promoted");
+      expect(wake.status).not.toBe("cancelled");
+    }
   });
 
   // The admission half opens no transaction of its own: `heartbeat.ts` still
