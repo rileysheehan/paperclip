@@ -44,6 +44,7 @@ import {
 } from "../../../services/issue-queued-comment-queue.js";
 import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds } from "../../run-dispatch/index.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
+import { interactionWakeCarriedCommentIds } from "../domain/interaction-replay.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
@@ -594,6 +595,71 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .limit(1)
         .then((rows) => rows[0] ?? null);
       return row !== null;
+    },
+
+    async getInteractionReplayFacts({ companyId, issue, finishingRun, candidate }) {
+      const interactionId = readNonEmptyString(candidate.deferredContextSeed.interactionId);
+      const interaction = interactionId
+        ? await tx
+          .select({
+            id: issueThreadInteractions.id,
+            issueId: issueThreadInteractions.issueId,
+            kind: issueThreadInteractions.kind,
+            status: issueThreadInteractions.status,
+            result: issueThreadInteractions.result,
+            resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+            resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+            resolvedByRunId: issueThreadInteractions.resolvedByRunId,
+          })
+          .from(issueThreadInteractions)
+          .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, interactionId)))
+          .then((rows) => rows[0] ?? null)
+        : null;
+      const companionCommentIds = interaction?.resolvedByRunId && interaction.resolvedByAgentId
+        ? await tx
+          .select({ id: issueComments.id })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.companyId, companyId),
+            eq(issueComments.issueId, issue.id),
+            eq(issueComments.createdByRunId, interaction.resolvedByRunId),
+            eq(issueComments.authorAgentId, interaction.resolvedByAgentId),
+            isNull(issueComments.deletedAt),
+          ))
+          .then((rows) => rows.map((row) => row.id))
+        : [];
+      const carriedIds = interactionWakeCarriedCommentIds(candidate);
+      const carriedComments = carriedIds.length
+        ? await tx
+          .select({ id: issueComments.id, updatedAt: issueComments.updatedAt, deletedAt: issueComments.deletedAt })
+          .from(issueComments)
+          .where(and(
+            eq(issueComments.companyId, companyId),
+            eq(issueComments.issueId, issue.id),
+            inArray(sql<string>`${issueComments.id}::text`, carriedIds),
+          ))
+          .then((rows) => rows.map((row) => ({
+            id: row.id, updatedAt: row.updatedAt.toISOString(), deleted: row.deletedAt !== null,
+          })))
+        : [];
+      const [{ count: finishingRunCommentCount } = { count: 0 }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(issueComments)
+        .where(and(
+          eq(issueComments.companyId, companyId),
+          eq(issueComments.issueId, issue.id),
+          eq(issueComments.createdByRunId, finishingRun.id),
+          isNull(issueComments.deletedAt),
+        ));
+      return {
+        candidate,
+        finishingRun,
+        issue,
+        interaction: interaction ? { ...interaction, result: interaction.result ?? null } : null,
+        companionCommentIds,
+        carriedComments,
+        finishingRunCommentCount: Number(finishingRunCommentCount),
+      };
     },
 
     async isAutomaticRecoverySuppressedByPauseHold({ companyId, issueId }) {
