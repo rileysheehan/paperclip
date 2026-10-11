@@ -637,6 +637,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
             resolvedByUserId: issueThreadInteractions.resolvedByUserId,
             resolvedByRunId: issueThreadInteractions.resolvedByRunId,
+            resolvedAt: issueThreadInteractions.resolvedAt,
           })
           .from(issueThreadInteractions)
           .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.id, interactionId)))
@@ -678,14 +679,32 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           eq(issueComments.createdByRunId, finishingRun.id),
           isNull(issueComments.deletedAt),
         ));
+      const finishingRunGates = await tx
+        .select({
+          id: issueThreadInteractions.id,
+          status: issueThreadInteractions.status,
+          continuationPolicy: issueThreadInteractions.continuationPolicy,
+          createdByAgentId: issueThreadInteractions.createdByAgentId,
+          createdAt: issueThreadInteractions.createdAt,
+        })
+        .from(issueThreadInteractions)
+        .where(and(
+          eq(issueThreadInteractions.companyId, companyId),
+          eq(issueThreadInteractions.issueId, issue.id),
+          eq(issueThreadInteractions.sourceRunId, finishingRun.id),
+        ))
+        .then((rows) => rows.map((row) => ({ ...row, createdAt: row.createdAt.toISOString() })));
       return {
         candidate,
         finishingRun,
         issue,
-        interaction: interaction ? { ...interaction, result: interaction.result ?? null } : null,
+        interaction: interaction
+          ? { ...interaction, result: interaction.result ?? null, resolvedAt: interaction.resolvedAt?.toISOString() ?? null }
+          : null,
         companionCommentIds,
         carriedComments,
         finishingRunCommentCount: Number(finishingRunCommentCount),
+        finishingRunGates,
       };
     },
 
