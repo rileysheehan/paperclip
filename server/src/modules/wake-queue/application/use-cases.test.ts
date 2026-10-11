@@ -127,6 +127,7 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
     getInteractionReplayFacts: vi.fn(async (input: Parameters<WakeQueueTransaction["getInteractionReplayFacts"]>[0]) => ({
       candidate: input.candidate, finishingRun: input.finishingRun, issue: input.issue,
       interaction: null, companionCommentIds: [], carriedComments: [], finishingRunCommentCount: 0, finishingRunGates: [],
+      targetRevisions: [],
     })),
     isAutomaticRecoverySuppressedByPauseHold: vi.fn(async () => false),
     isImmediateRecoverySourceBlocked: vi.fn(async () => false),
@@ -1546,7 +1547,7 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
   const OWNER = "finishing-agent";
   const REVIEWER = "reviewer-agent";
   const CARD = "card-1";
-  const RESULT = { outcome: "accepted", version: 1 };
+  const RESULT = { outcome: "rejected", reason: "Probe 2 fails at abc.", version: 1 };
   const ownerRun: RunSnapshot = {
     ...RUN,
     id: "owner-run",
@@ -1556,7 +1557,7 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
       issueId: ISSUE.id, commentId: "review-comment", wakeCommentIds: ["review-comment"],
       executionContinuation: {
         originCommentIds: ["review-comment"],
-        interactionOutcomes: [{ id: CARD, kind: "request_confirmation", status: "accepted", result: RESULT }],
+        interactionOutcomes: [{ id: CARD, kind: "request_confirmation", status: "rejected", result: RESULT }],
         messages: [{ id: "review-comment", updatedAt: "2026-10-10T20:00:00.000Z", deleted: false }],
       },
     },
@@ -1568,18 +1569,21 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
     requestedByActorId: REVIEWER,
     preservesIndependentContinuation: true,
     payload: { issueId: ISSUE.id, interactionId: CARD, interactionKind: "request_confirmation",
-      interactionStatus: "accepted", sourceCommentId: null, sourceRunId: "owner-older", mutation: "interaction" },
-    deferredContextSeed: { source: "issue.interaction.accept", issueId: ISSUE.id, taskId: ISSUE.id, taskKey: ISSUE.id,
+      interactionStatus: "rejected", sourceCommentId: null, sourceRunId: "owner-older", mutation: "interaction" },
+    deferredContextSeed: { source: "issue.interaction.reject", issueId: ISSUE.id, taskId: ISSUE.id, taskKey: ISSUE.id,
       wakeReason: "issue_commented", interactionId: CARD, interactionKind: "request_confirmation",
-      interactionStatus: "accepted", sourceCommentId: null, sourceRunId: "owner-older" },
+      interactionStatus: "rejected", sourceCommentId: null, sourceRunId: "owner-older" },
   });
   const interaction = (overrides: Record<string, unknown> = {}) => ({
-    id: CARD, issueId: ISSUE.id, kind: "request_confirmation", status: "accepted", result: RESULT,
+    id: CARD, issueId: ISSUE.id, kind: "request_confirmation", status: "rejected", result: RESULT,
     resolvedByAgentId: REVIEWER, resolvedByUserId: null, resolvedByRunId: "review-run",
-    resolvedAt: "2026-10-10T19:59:00.000Z", ...overrides,
+    resolvedAt: "2026-10-10T19:59:00.000Z", addresseeAgentId: REVIEWER as string | null,
+    target: { type: "custom", key: "pr-1", revisionId: "abc" } as unknown, ...overrides,
   });
-  const nextGate = { id: "next-card", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: OWNER,
-    createdAt: "2026-10-10T20:01:00.000Z" };
+  // Revision 3: the owner put a NEW revision of the same target back to the same reviewer.
+  const nextGate = { id: "next-card", kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee",
+    createdByAgentId: OWNER, addresseeAgentId: REVIEWER as string | null,
+    target: { type: "custom", key: "pr-1", revisionId: "def" } as unknown, createdAt: "2026-10-10T20:01:00.000Z" };
   const inReview: IssueSnapshot = { ...ISSUE, status: "in_review", assigneeAgentId: OWNER };
 
   async function drain(candidate: DeferredWakeCandidate, run: RunSnapshot, rows: {
@@ -1593,6 +1597,7 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
         interaction: rows.interaction === undefined ? interaction() : rows.interaction,
         companionCommentIds: ["review-comment"], carriedComments: [], finishingRunCommentCount: rows.ownComments ?? 1,
         finishingRunGates: rows.gates ?? [nextGate],
+        targetRevisions: [],
       })),
     });
     const release = createReleaseIssueExecution({
@@ -1629,6 +1634,25 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
   it("promotes it when the finishing run only commented progress and opened no new gate (revision 2)", async () => {
     const { result, transaction } = await drain(resolutionWake(), ownerRun, { gates: [] });
     expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the finishing run only opened an unrelated question (revision 3, Vasco's control)", async () => {
+    const typography = { ...nextGate, id: "typography", kind: "ask_user_questions", addresseeAgentId: null, target: null };
+    const { result, transaction } = await drain(resolutionWake(), ownerRun, { gates: [typography] });
+    expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the new card puts up the same revision again (revision 3)", async () => {
+    const same = { ...nextGate, target: { type: "custom", key: "pr-1", revisionId: "abc" } };
+    const { result } = await drain(resolutionWake(), ownerRun, { gates: [same] });
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the rejected card named no revision (revision 3: application unprovable)", async () => {
+    const { result } = await drain(resolutionWake(), ownerRun,
+      { interaction: interaction({ target: { type: "custom", key: "pr-1" } }) });
     expect(result.outcome.kind).toBe("promoted");
   });
 
