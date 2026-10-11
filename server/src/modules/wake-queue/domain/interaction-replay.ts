@@ -14,7 +14,16 @@
 //
 // Revision 2 (Vasco's review): the trigger must be the run's own direct wake
 // comment, never an inherited continuation origin, and a successful comment is
-// not proof of application; only the newer pending gate is.
+// not proof of application.
+//
+// Revision 3 (Vasco's re-review): a newer pending gate is not proof either; an
+// unrelated question would pass. The outcome counts as applied only when it is
+// a reviewer's rejection of an exact target revision and the owner's run put a
+// NEW revision of that same target back to that same reviewer. Then the
+// rejected revision has been superseded at its own scope, and the reviewer's
+// pending card on the new revision is where the next verdict comes from.
+// Acceptances, answers and every unrevisioned or differently scoped card keep
+// their wake: their application has no structural proof.
 //
 // This file only decides from facts. The adapter reads the rows; nothing here
 // queries a database or reads the clock. Every unknown shape keeps the wake.
@@ -102,6 +111,10 @@ export type InteractionReplayFacts = {
     resolvedByRunId: string | null;
     /** ISO time the interaction was resolved, or null. */
     resolvedAt: string | null;
+    /** The card's addressee agent, or null. */
+    addresseeAgentId: string | null;
+    /** The card's `payload.target`, verbatim (unknown shape; read defensively). */
+    target: unknown;
   } | null;
   /** Live (not deleted) comments on this issue written by the interaction's resolving run and agent. */
   companionCommentIds: string[];
@@ -112,12 +125,21 @@ export type InteractionReplayFacts = {
   /** Interactions on this issue opened by the finishing run (`source_run_id`), in their current state. */
   finishingRunGates: Array<{
     id: string;
+    kind: string;
     status: string;
     continuationPolicy: string;
     createdByAgentId: string | null;
+    addresseeAgentId: string | null;
+    /** The gate's `payload.target`, verbatim. */
+    target: unknown;
     /** ISO time. */
     createdAt: string;
   }>;
+  /**
+   * Every document revision named by an `issue_document` target above (the resolved card's and the gates'), as
+   * stored: which issue document (issue + key) it belongs to and when it was created. A missing id is absent.
+   */
+  targetRevisions: Array<{ revisionId: string; documentId: string; issueId: string; key: string; createdAt: string }>;
 };
 
 export type InteractionReplayKeepReason =
@@ -134,6 +156,7 @@ export type InteractionReplayKeepReason =
   | "finishing_run_other_issue"
   | "finishing_run_did_not_act"
   | "outcome_not_applied"
+  | "outcome_application_unprovable"
   | "outcome_not_delivered"
   | "not_triggered_by_companion"
   | "carried_comment_not_delivered";
@@ -197,26 +220,88 @@ export function triggeredByCompanion(context: Record<string, unknown>, companion
   return true;
 }
 
+type Target = { type: string; key: string; revisionId: string; issueId: string | null; documentId: string | null };
+
+/** A card target that names one exact revision of one thing, or null. */
+export function revisionedTarget(value: unknown): Target | null {
+  const target = object(value);
+  const type = string(target.type);
+  const key = string(target.key);
+  const revisionId = string(target.revisionId);
+  if (!type || !key || !revisionId || (type !== "custom" && type !== "issue_document")) return null;
+  return { type, key, revisionId, issueId: string(target.issueId), documentId: string(target.documentId) };
+}
+
 /**
- * The outcome was applied when the finishing run handed the issue to a newer gate of its own: the issue is in
- * review, and that run opened (as this owner) a card after the resolution which is still pending and wakes the
- * owner on any answer. Then the old resolution has been consumed into the next decision; re-delivering it can
- * only find the issue waiting on that newer card. A comment, a blocked or in-progress state, or a gate whose
- * answer might not wake the owner is not proof, and keeps the wake.
+ * The resolved card can carry structural proof of application: an agent reviewer's REJECTION of a
+ * `request_confirmation` that names one exact target revision and was addressed to that reviewer. Acceptances,
+ * answers, unaddressed or unrevisioned cards have no such proof.
  */
-export function appliedByNewerGate(facts: InteractionReplayFacts): boolean {
+export function applicationProvable(facts: InteractionReplayFacts): boolean {
+  const { interaction } = facts;
+  return Boolean(
+    interaction &&
+    interaction.kind === "request_confirmation" &&
+    interaction.status === "rejected" &&
+    interaction.resolvedByAgentId &&
+    interaction.addresseeAgentId === interaction.resolvedByAgentId &&
+    revisionedTarget(interaction.target),
+  );
+}
+
+function sameIssueDocument(facts: InteractionReplayFacts, rejected: Target, next: Target, resolvedAt: number): boolean {
+  const issueId = facts.issue.id;
+  for (const target of [rejected, next]) {
+    if (target.issueId !== null && target.issueId !== issueId) return false;
+  }
+  if (rejected.documentId !== null && next.documentId !== null && rejected.documentId !== next.documentId) return false;
+  const find = (id: string) => facts.targetRevisions.find((revision) => revision.revisionId === id);
+  const before = find(rejected.revisionId);
+  const after = find(next.revisionId);
+  if (!before || !after) return false;
+  const createdAt = Date.parse(after.createdAt);
+  return before.issueId === issueId && after.issueId === issueId &&
+    before.key === rejected.key && after.key === rejected.key &&
+    before.documentId === after.documentId &&
+    (rejected.documentId === null || rejected.documentId === before.documentId) &&
+    Number.isFinite(createdAt) && createdAt > resolvedAt;
+}
+
+/**
+ * The rejected outcome was applied at its own scope when the finishing run (as the owner, after the resolution, with
+ * the issue in review) opened a still-pending `request_confirmation` that wakes the owner on any answer, is addressed
+ * to the same reviewer, and names the SAME target (type and key; for an issue document, the same issue document) at a
+ * DIFFERENT revision. For an issue document both revisions must be stored revisions of that document and the new one
+ * must postdate the resolution. Anything else, including a newer card on another target, a card with no target, the
+ * same revision again or a card for someone else, is not proof and keeps the wake.
+ */
+export function appliedAtSameScope(facts: InteractionReplayFacts): boolean {
   const { issue, interaction, candidate } = facts;
-  if (!interaction?.resolvedAt || issue.status !== "in_review") return false;
+  if (!interaction?.resolvedAt || issue.status !== "in_review" || !applicationProvable(facts)) return false;
+  const rejected = revisionedTarget(interaction.target);
   const resolvedAt = Date.parse(interaction.resolvedAt);
-  if (!Number.isFinite(resolvedAt)) return false;
+  if (!rejected || !Number.isFinite(resolvedAt)) return false;
   return facts.finishingRunGates.some((gate) => {
     const createdAt = Date.parse(gate.createdAt);
-    return gate.id !== interaction.id &&
-      gate.status === "pending" &&
-      gate.continuationPolicy === "wake_assignee" &&
-      gate.createdByAgentId === candidate.agentId &&
-      Number.isFinite(createdAt) &&
-      createdAt > resolvedAt;
+    const next = revisionedTarget(gate.target);
+    if (
+      gate.id === interaction.id ||
+      gate.kind !== "request_confirmation" ||
+      gate.status !== "pending" ||
+      gate.continuationPolicy !== "wake_assignee" ||
+      gate.createdByAgentId !== candidate.agentId ||
+      gate.addresseeAgentId !== interaction.resolvedByAgentId ||
+      !Number.isFinite(createdAt) ||
+      createdAt <= resolvedAt ||
+      !next ||
+      next.type !== rejected.type ||
+      next.key !== rejected.key ||
+      next.revisionId === rejected.revisionId
+    ) {
+      return false;
+    }
+    if (rejected.type === "custom") return true;
+    return sameIssueDocument(facts, rejected, next, resolvedAt);
   });
 }
 
@@ -319,7 +404,10 @@ export function decideInteractionReplay(facts: InteractionReplayFacts): Interact
   if (!triggeredByCompanion(finishingRun.contextSnapshot, facts.companionCommentIds)) {
     return { kind: "keep", reason: "not_triggered_by_companion" };
   }
-  if (!appliedByNewerGate(facts)) {
+  if (!applicationProvable(facts)) {
+    return { kind: "keep", reason: "outcome_application_unprovable" };
+  }
+  if (!appliedAtSameScope(facts)) {
     return { kind: "keep", reason: "outcome_not_applied" };
   }
 
