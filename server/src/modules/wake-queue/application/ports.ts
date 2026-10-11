@@ -212,7 +212,8 @@ export interface WakeQueueTransaction {
   /**
    * Rows the interaction-replay rule (domain/interaction-replay.ts, MER-646) decides from: the interaction the
    * deferred wake names, its resolving run's comments on this issue, the wake's carried comments, the finishing
-   * run's own comments and the interactions it opened on this issue. Read-only; only called for an interaction wake behind a succeeded same-agent run.
+   * run's own comments, the interactions it opened on this issue (kind, addressee, target), the resolved card's
+   * addressee and target, and the issue-document revisions those targets name. Read-only; only called for an interaction wake behind a succeeded same-agent run.
    */
   getInteractionReplayFacts(input: {
     companyId: string;
