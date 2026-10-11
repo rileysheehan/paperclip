@@ -18,6 +18,7 @@
  *   --source           session source tag for filtering
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -215,6 +216,42 @@ export function buildPrompt(
 // Output parsing
 // ---------------------------------------------------------------------------
 
+/** Environment names Hermes reads (agent/resume_prefix_dedupe.py, MER-646); both are consumed on first read. */
+export const RESUME_PREFIX_SHA256_ENV = "HERMES_RESUME_UNCHANGED_PREFIX_SHA256";
+export const RESUME_PREFIX_CHARS_ENV = "HERMES_RESUME_UNCHANGED_PREFIX_CHARS";
+
+const ASSIGNMENT_WAKE_REASONS = new Set(["issue_assigned", "issue_reassigned", "issue_assignee_changed"]);
+
+/**
+ * Offer Hermes the exact instruction block this launch prepends, so a resumed session that still holds the
+ * byte-identical block verbatim in its protected head may reference it instead of receiving another copy (MER-646).
+ * Only an ordinary resumed task wake qualifies: a fresh session, a recovery, retry or interrupted/handed-off
+ * continuation, an assignment, a forced fresh session or a chat conversation always gets the full block. The prompt
+ * itself is never changed here; Hermes decides from its own transcript, and a Hermes without the patch ignores the
+ * variables. `chars` counts Unicode code points, which is how Python slices the message.
+ */
+export function resumedInstructionsOptIn(input: {
+  instructionsContent: string | null;
+  prevSessionId: string | null | undefined;
+  persistSession: boolean;
+  context: Record<string, unknown>;
+}): { sha256: string; chars: number } | null {
+  const { instructionsContent, context } = input;
+  if (!instructionsContent || !input.persistSession || !input.prevSessionId) return null;
+  if (isPaperclipRecoveryWakePayload(context.paperclipWake)) return null;
+  if (context.forceFreshSession === true || context.conversationMode === true) return null;
+  const wakeReason = typeof context.wakeReason === "string" ? context.wakeReason : "";
+  if (ASSIGNMENT_WAKE_REASONS.has(wakeReason)) return null;
+  const continuation = context.executionContinuation;
+  if (continuation && typeof continuation === "object" && !Array.isArray(continuation) &&
+    (continuation as Record<string, unknown>).interruptedRunId) return null;
+  if (context.interruptedRunId || context.explicitUserContinuation || context.retryOfRunId) return null;
+  return {
+    sha256: createHash("sha256").update(instructionsContent, "utf8").digest("hex"),
+    chars: Array.from(instructionsContent).length,
+  };
+}
+
 /** Regex to extract session ID from Hermes quiet-mode output: "session_id: <id>" */
 const SESSION_ID_REGEX = /^session_id:\s*(\S+)/m;
 
@@ -407,9 +444,11 @@ export async function execute(
   // when present, inject that bundle into the Hermes prompt.
   const instructionsFilePath = cfgString(config.instructionsFilePath);
   let agentInstructions = "";
+  let instructionsContent: string | null = null;
   if (instructionsFilePath) {
     try {
       agentInstructions = await fs.readFile(instructionsFilePath, "utf-8");
+      instructionsContent = agentInstructions;
       const loadedInstructionsLength = agentInstructions.length;
       const instructionsFileDir = path.dirname(instructionsFilePath);
       agentInstructions += `\nThe above agent instructions were loaded from ${instructionsFilePath}. Resolve any relative file references from ${instructionsFileDir}/.`;
@@ -508,6 +547,21 @@ export async function execute(
   if (envWakeReason) env.PAPERCLIP_WAKE_REASON = envWakeReason;
   const envCommentId = cfgString(ctxContext.commentId) || cfgString(ctxContext.wakeCommentId) || cfgString(ctx.config?.commentId);
   if (envCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = envCommentId;
+
+  // Never inherit a stale opt-in; set it only for this launch's exact leading block (MER-646).
+  delete env[RESUME_PREFIX_SHA256_ENV];
+  delete env[RESUME_PREFIX_CHARS_ENV];
+  const resumedInstructions = agentInstructions
+    ? resumedInstructionsOptIn({ instructionsContent, prevSessionId, persistSession, context: ctxContext })
+    : null;
+  if (resumedInstructions) {
+    env[RESUME_PREFIX_SHA256_ENV] = resumedInstructions.sha256;
+    env[RESUME_PREFIX_CHARS_ENV] = String(resumedInstructions.chars);
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Offered resumed-session instruction reference (sha256 ${resumedInstructions.sha256.slice(0, 12)}, ${resumedInstructions.chars} chars)\n`,
+    );
+  }
 
   // ── Resolve working directory ──────────────────────────────────────────
   const cwd =
