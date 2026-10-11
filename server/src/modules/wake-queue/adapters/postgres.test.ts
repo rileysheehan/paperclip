@@ -16,8 +16,11 @@ import {
   createDb,
   environmentLeases,
   heartbeatRunEvents,
+  documentRevisions,
+  documents,
   heartbeatRuns,
   issueComments,
+  issueDocuments,
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
@@ -38,6 +41,8 @@ import type { WakeQueuePostgresAdapterDeps } from "./postgres.js";
 import { createReleaseIssueExecution } from "../application/use-cases.js";
 import { createFreshIssueRunAdmission } from "../application/fresh-issue-run.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../services/issue-queued-comment-queue.js";
+
+type InteractionPayload = typeof issueThreadInteractions.$inferInsert["payload"];
 
 // Proves the atomicity and company-scope properties the security review
 // requires: every mutation names `companyId` in its own SQL `WHERE` clause,
@@ -75,6 +80,9 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     await db.delete(issueComments);
     await db.delete(heartbeatRunEvents);
     await db.delete(environmentLeases);
+    await db.delete(issueDocuments);
+    await db.delete(documentRevisions);
+    await db.delete(documents);
     // `heartbeat_runs.wakeup_request_id` references `agent_wakeup_requests.id`,
     // so the run row must go first.
     await db.delete(nativeRunFinalizations);
@@ -1790,6 +1798,10 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     "applied", "person_resolved", "fresh_comment", "run_wrote_nothing", "other_trigger", "changed_result",
     // Revision 2 (Vasco): inherited origin only, progress-only comment, answered gate, blocked issue.
     "inherited_origin_only", "progress_only", "gate_answered", "left_blocked",
+    // Revision 3 (Vasco's re-review): a newer card is proof only when it is a new revision of the rejected target,
+    // back to the same reviewer. "unrelated_gate" is his typography control.
+    "unrelated_gate", "same_revision", "next_stage_card", "unrevisioned_card",
+    "doc_applied", "doc_revision_before_resolution", "doc_other_document",
   ])("cancels an agent reviewer's resolution wake only when its outcome was already applied (%s)", async (scenario) => {
     const companyId = await seedCompany();
     const owner = await seedAgent({ companyId, name: "Owner" });
@@ -1802,9 +1814,33 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     const [unrelated] = await db.insert(issueComments).values({ companyId, issueId, body: "Other note.", authorAgentId: reviewer }).returning();
     const result = { version: 1 as const, outcome: "rejected" as const, reason: "Two probes fail." };
     const personal = scenario === "person_resolved";
+    const resolvedAt = new Date(Date.now() - 60_000);
+    // Issue-document scenarios: the rejected card names revision 1 of this issue's "plan"; the owner's run stores
+    // revision 2 (before or after the resolution) and, for doc_other_document, on a different document.
+    const doc = scenario.startsWith("doc_") ? await (async () => {
+      const seedDoc = async (key: string) => {
+        const [row] = await db.insert(documents).values({ companyId, latestBody: "v1" }).returning();
+        await db.insert(issueDocuments).values({ companyId, issueId, documentId: row.id, key });
+        return row.id;
+      };
+      const planId = await seedDoc("plan");
+      const otherId = scenario === "doc_other_document" ? await seedDoc("notes") : planId;
+      const [v1] = await db.insert(documentRevisions).values({
+        companyId, documentId: planId, revisionNumber: 1, body: "v1", createdAt: new Date(resolvedAt.getTime() - 60_000),
+      }).returning();
+      const [v2] = await db.insert(documentRevisions).values({
+        companyId, documentId: otherId, revisionNumber: otherId === planId ? 2 : 1, body: "v2",
+        createdAt: scenario === "doc_revision_before_resolution" ? new Date(resolvedAt.getTime() - 30_000) : new Date(),
+      }).returning();
+      return { planId, otherId, v1: v1.id, v2: v2.id };
+    })() : null;
+    const cardTarget = doc
+      ? { type: "issue_document", key: "plan", issueId, documentId: doc.planId, revisionId: doc.v1 }
+      : scenario === "unrevisioned_card" ? { type: "custom", key: "pr-1" } : { type: "custom", key: "pr-1", revisionId: "abc" };
     const [card] = await db.insert(issueThreadInteractions).values({
-      companyId, issueId, kind: "request_confirmation", status: "rejected", payload: { version: 1, prompt: "Review?" },
-      result, resolvedAt: new Date(Date.now() - 60_000),
+      companyId, issueId, kind: "request_confirmation", status: "rejected",
+      payload: { version: 1, prompt: "Review?", target: cardTarget } as InteractionPayload,
+      result, resolvedAt, addresseeAgentId: personal ? null : reviewer,
       resolvedByAgentId: personal ? null : reviewer, resolvedByRunId: personal ? null : reviewRunId,
       resolvedByUserId: personal ? "riley" : null,
     }).returning();
@@ -1823,11 +1859,22 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     if (scenario !== "run_wrote_nothing") {
       await db.insert(issueComments).values({ companyId, issueId, body: "Fixed.", authorAgentId: owner, createdByRunId: ownerRunId });
     }
-    if (scenario !== "progress_only") {
-      // The owner's run applied the verdict by opening its next gate (pending, wakes it on any answer).
+    if (scenario === "unrelated_gate") {
+      // Vasco's control: the run only says the rejected revision is unchanged, then asks an unrelated question.
+      await db.insert(issueThreadInteractions).values({
+        companyId, issueId, kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+        payload: { version: 1, questions: [{ id: "font", prompt: "Which typeface for the report?", options: [] }] } as unknown as InteractionPayload,
+        createdByAgentId: owner, sourceRunId: ownerRunId, createdAt: new Date(),
+      });
+    } else if (scenario !== "progress_only") {
+      // The owner's run applied the verdict at its scope: a new revision of the same target, back to the reviewer.
+      const nextTarget = doc
+        ? { type: "issue_document", key: "plan", issueId, documentId: doc.otherId, revisionId: doc.v2 }
+        : { type: "custom", key: "pr-1", revisionId: scenario === "same_revision" ? "abc" : "def" };
       await db.insert(issueThreadInteractions).values({
         companyId, issueId, kind: "request_confirmation", status: scenario === "gate_answered" ? "accepted" : "pending",
-        continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Corrected; review again?" },
+        continuationPolicy: "wake_assignee", payload: { version: 1, prompt: "Corrected; review again?", target: nextTarget } as InteractionPayload,
+        addresseeAgentId: scenario === "next_stage_card" ? null : reviewer,
         createdByAgentId: owner, sourceRunId: ownerRunId, createdAt: new Date(),
       });
     }
@@ -1853,7 +1900,7 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     });
     const outcome = (await release({ companyId, runId: ownerRunId, now: new Date() })).outcome;
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
-    if (scenario === "applied") {
+    if (scenario === "applied" || scenario === "doc_applied") {
       expect(outcome.kind).not.toBe("promoted");
       expect(wake.status).toBe("cancelled");
       expect(wake.error).toBe(`Interaction outcome already applied: interaction ${card.id} was delivered to succeeded run ${ownerRunId}`);
