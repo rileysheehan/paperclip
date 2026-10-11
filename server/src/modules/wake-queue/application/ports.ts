@@ -1,3 +1,4 @@
+import type { InteractionReplayFacts } from "../domain/interaction-replay.js";
 import type { ReleaseRecoveryBlockedNoticeKind } from "../domain/policy.js";
 import type {
   InvokableAgentSnapshot,
@@ -237,6 +238,17 @@ export interface WakeQueueTransaction {
   hasExplicitBlockerPath(input: { companyId: string; issueId: string }): Promise<boolean>;
   /** A pending issue-thread interaction on this issue whose answer wakes the assignee (`wake_assignee` / `wake_assignee_on_accept`). */
   hasPendingWakeInteraction(input: { companyId: string; issueId: string }): Promise<boolean>;
+  /**
+   * Rows the interaction-replay rule (domain/interaction-replay.ts, MER-646) decides from: the interaction the
+   * deferred wake names, its resolving run's comments on this issue, the wake's carried comments and the finishing
+   * run's own comments. Read-only; only called for an interaction wake behind a succeeded same-agent run.
+   */
+  getInteractionReplayFacts(input: {
+    companyId: string;
+    issue: IssueSnapshot;
+    finishingRun: RunSnapshot;
+    candidate: DeferredWakeCandidate;
+  }): Promise<InteractionReplayFacts>;
   isAutomaticRecoverySuppressedByPauseHold(input: { companyId: string; issueId: string }): Promise<boolean>;
   /** Deny-only facts from the exact finishing run and its durable chat wake owner. */
   isImmediateRecoverySourceBlocked(input: { companyId: string; runId: string }): Promise<boolean>;
