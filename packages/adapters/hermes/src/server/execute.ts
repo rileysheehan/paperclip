@@ -32,6 +32,7 @@ import {
   runChildProcess,
   buildPaperclipEnv,
   buildRuntimeToolsEnv,
+  isForbiddenConfigEnvKey,
   renderTemplate,
   ensureAbsoluteDirectory,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
@@ -529,6 +530,14 @@ export async function execute(
     ...buildPaperclipEnv(ctx.agent),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
   };
+
+  // Server-only authority (signing roots, the secrets key) is never a worker
+  // input, whether inherited from the server's environment or bound in config;
+  // runChildProcess withholds it again at launch (MER-806). Uses the existing
+  // export so this file still loads against an older adapter-utils.
+  for (const key of Object.keys(env)) {
+    if (isForbiddenConfigEnvKey(key)) delete env[key];
+  }
 
   if (ctx.runId) env.PAPERCLIP_RUN_ID = ctx.runId;
 

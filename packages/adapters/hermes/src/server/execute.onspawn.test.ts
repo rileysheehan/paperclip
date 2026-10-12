@@ -213,4 +213,34 @@ describe("hermes-local adapter onSpawn forwarding", () => {
       else process.env.PAPERCLIP_API_KEY = previousApiKey;
     }
   });
+
+  it("hands runChildProcess no server-only authority, inherited or configured (MER-806)", async () => {
+    const previousJwt = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    const previousSigning = process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET;
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = "synthetic-mer806-parent-jwt";
+    process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = "synthetic-mer806-parent-signing";
+    try {
+      const { ctx } = makeCtx({
+        env: {
+          BETTER_AUTH_SECRET: "synthetic-mer806-config-better-auth",
+          PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: "synthetic-mer806-config-signing",
+          ANTHROPIC_API_KEY: "synthetic-mer806-provider",
+        },
+      });
+      await execute(ctx as any);
+      const opts = vi.mocked(serverUtils.runChildProcess).mock.calls.at(-1)![3] as {
+        env: Record<string, string>;
+      };
+      expect(opts.env).not.toHaveProperty("PAPERCLIP_AGENT_JWT_SECRET");
+      expect(opts.env).not.toHaveProperty("PAPERCLIP_TOOL_ACTION_SIGNING_SECRET");
+      expect(opts.env).not.toHaveProperty("BETTER_AUTH_SECRET");
+      expect(opts.env.ANTHROPIC_API_KEY).toBe("synthetic-mer806-provider");
+      expect(opts.env.PAPERCLIP_AGENT_ID).toBe("agent-1");
+    } finally {
+      if (previousJwt === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+      else process.env.PAPERCLIP_AGENT_JWT_SECRET = previousJwt;
+      if (previousSigning === undefined) delete process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET;
+      else process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET = previousSigning;
+    }
+  });
 });
