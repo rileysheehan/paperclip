@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
-import { beforeAll, afterAll, describe, it, expect } from "vitest";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { beforeAll, afterAll, afterEach, describe, it, expect } from "vitest";
 import {
   agentWakeupRequests, agents, companies, createDb, environmentLeases, heartbeatRuns, issueRecoveryActions, issues,
 } from "@paperclipai/db";
@@ -193,7 +193,7 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 });
 
-// MER-781 (#15019 review): the changes-requested direction, a failed or
+// Review follow-up: the changes-requested direction, a failed or
 // interrupted admission, and exactly one continuation however the attempts
 // interleave. Admission stamps the receipt in its issue-locked transaction, so
 // the stamp and the wake commit together; there is no claim that can expire.
@@ -318,7 +318,7 @@ const support = await getEmbeddedPostgresTestSupport();
   // A trigger on the owner's re-admission insert, to fail it or hold it open
   // inside the admission transaction (which holds the issue lock).
   async function onKeyedInsert(f: Fixture, body: string) {
-    const name = `mer781_${f.short}`;
+    const name = `handoff_readmit_${f.short}`;
     await db.execute(sql.raw(`create sequence if not exists ${name}_seq`));
     await db.execute(sql.raw(`create or replace function ${name}() returns trigger language plpgsql as $$
       begin
@@ -332,9 +332,9 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.execute(sql.raw(`drop function if exists ${name}()`));
     };
   }
-  const failInserts = (f: Fixture) => onKeyedInsert(f, "raise exception 'mer781: injected insert failure';");
+  const failInserts = (f: Fixture) => onKeyedInsert(f, "raise exception 'injected insert failure';");
   const holdFirstInsert = (f: Fixture, seconds: number) =>
-    onKeyedInsert(f, `if nextval('mer781_${f.short}_seq') = 1 then perform pg_sleep(${seconds}); end if;`);
+    onKeyedInsert(f, `if nextval('handoff_readmit_${f.short}_seq') = 1 then perform pg_sleep(${seconds}); end if;`);
   async function waitForSleeper(f: Fixture) {
     for (let i = 0; i < 200; i += 1) {
       const rows = await db.execute(sql.raw(
@@ -511,7 +511,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((runs[0]!.contextSnapshot as Record<string, unknown>).forged).toBeUndefined();
   });
 
-  // Acceptance gate (MER-781 plan): a delayed attempt resuming after another
+  // Exactly once: a delayed attempt resuming after another
   // attempt already admitted the handoff adds no second continuation.
   it("adds nothing when a delayed attempt reaches admission after another attempt admitted", async () => {
     const f = await seed();
@@ -706,5 +706,205 @@ const support = await getEmbeddedPostgresTestSupport();
     await heartbeatService(db).readmitLeaseBlockedHandoffs(outgoingRun(f), f.issueId);
     await heartbeatService(db).retryLeaseHandoffReadmits();
     expect(await issueRuns(f)).toHaveLength(0);
+  });
+});
+
+// The retry pass reads a bounded page of receipts. Receipts it cannot act on,
+// because their interrupted run is still live or because a later gate refuses
+// them, must not hide a newer handoff that is ready, and must stay as they are.
+(support.supported ? describe : describe.skip)("lease-blocked handoff: the retry page", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("lease-handoff-page-");
+    db = createDb(database.connectionString);
+  }, 30000);
+  afterAll(async () => { await database?.cleanup(); });
+  // Each case starts with no receipt of an earlier case in the retry window.
+  afterEach(async () => {
+    await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.reason, "execution_reconciliation_required"));
+  });
+
+  const KEY = "lease-handoff-readmit:";
+  const STAGE = randomUUID();
+
+  async function seed() {
+    const companyId = randomUUID(), outgoingId = randomUUID(), ownerId = randomUUID(), otherId = randomUUID();
+    const issueId = randomUUID(), outgoingRunId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Handoff page", defaultResponsibleUserId: "board",
+      issuePrefix: `P${companyId.slice(0, 6)}` });
+    const agent = (id: string, name: string) => ({ id, companyId, name, role: "engineer", adapterType: "hermes_local",
+      status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    await db.insert(agents).values([agent(outgoingId, "Outgoing"), agent(ownerId, "Owner"), agent(otherId, "Other")]);
+    await db.insert(issues).values({ id: issueId, companyId, title: "Ready handoff", status: "todo",
+      assigneeAgentId: ownerId });
+    await db.insert(heartbeatRuns).values({ id: outgoingRunId, companyId, agentId: outgoingId,
+      runtimeMode: "legacy", status: "cancelled", errorCode: "issue_reassigned",
+      runnerProfileJson: { adapterDispatch: { adapterType: "hermes_local" } },
+      contextSnapshot: { issueId }, finishedAt: new Date() });
+    await db.insert(heartbeatRuns).values({ companyId, agentId: ownerId, status: "running" });
+    return { companyId, outgoingId, ownerId, otherId, issueId, outgoingRunId };
+  }
+  type Fixture = Awaited<ReturnType<typeof seed>>;
+
+  // The ready handoff: a real receipt from admission, then the lease released.
+  async function strandReady(f: Fixture) {
+    const [lease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+      heartbeatRunId: f.outgoingRunId, status: "active", provider: "local" }).returning();
+    await heartbeatService(db).wakeup(f.ownerId, {
+      source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      payload: { issueId: f.issueId, mutation: "update", interruptedRunId: f.outgoingRunId },
+      requestedByActorType: "agent", requestedByActorId: f.outgoingId,
+      contextSnapshot: { issueId: f.issueId, source: "issue.update", interruptedRunId: f.outgoingRunId },
+    });
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "succeeded" })
+      .where(eq(environmentLeases.id, lease!.id));
+    const rows = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.ownerId),
+      eq(agentWakeupRequests.reason, "execution_reconciliation_required"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.issueId}`));
+    expect(rows).toHaveLength(1);
+    return rows[0]!;
+  }
+
+  // Receipts of the same shape admission stores, for issues of their own.
+  // One statement, so they share one requested_at to the microsecond.
+  async function receipts(f: Fixture, issueIds: string[], runOf: string | ((issueId: string) => string),
+    extra: (issueId: string) => Record<string, unknown> = () => ({}), requestedAt?: Date) {
+    const run = (id: string) => typeof runOf === "string" ? runOf : runOf(id);
+    return db.insert(agentWakeupRequests).values(issueIds.map(id => ({ id, runId: run(id) })).map(({ id, runId }) => ({
+      companyId: f.companyId, agentId: f.ownerId, source: "assignment", triggerDetail: "system",
+      reason: "execution_reconciliation_required", status: "skipped", ...(requestedAt ? { requestedAt } : {}),
+      payload: { issueId: id, mutation: "update", interruptedRunId: runId, ...extra(id),
+        executionWait: { cause: "execution_owner_active", runId },
+        _paperclipWakeContext: { issueId: id, wakeReason: "issue_assigned", interruptedRunId: runId } },
+    }))).returning();
+  }
+  const newIssues = async (f: Fixture, n: number, values: Record<string, unknown> = {}) => {
+    const ids: string[] = Array.from({ length: n }, () => randomUUID());
+    await db.insert(issues).values(ids.map(id => ({ id, companyId: f.companyId, title: "Refused handoff",
+      status: "todo", assigneeAgentId: f.ownerId, ...values })));
+    return ids;
+  };
+  const runsOn = (f: Fixture, issueIds: string[]) => db.select().from(heartbeatRuns)
+    .where(eq(heartbeatRuns.companyId, f.companyId))
+    .then(rows => rows.filter(row => issueIds.includes(
+      (row.contextSnapshot as { issueId?: string } | null)?.issueId ?? "") && row.agentId !== f.outgoingId));
+  const keyedWakes = (f: Fixture, issueIds: string[]) => db.select().from(agentWakeupRequests)
+    .where(eq(agentWakeupRequests.companyId, f.companyId))
+    .then(rows => rows.filter(row => row.idempotencyKey?.startsWith(KEY) && row.status !== "skipped" &&
+      issueIds.includes((row.payload as { issueId?: string }).issueId ?? "")));
+  const snapshot = (ids: string[]) => db.select({
+    id: agentWakeupRequests.id, status: agentWakeupRequests.status, runId: agentWakeupRequests.runId,
+    payload: agentWakeupRequests.payload, updatedAt: agentWakeupRequests.updatedAt,
+    idempotencyKey: agentWakeupRequests.idempotencyKey,
+  }).from(agentWakeupRequests).where(inArray(agentWakeupRequests.id, ids)).orderBy(agentWakeupRequests.id);
+
+  // 100 is a full page; 99 leaves one place for the ready handoff (the control).
+  it.each([100, 99])("reaches a ready handoff behind %i receipts whose interrupted runs are still live", async (n) => {
+    const f = await seed();
+    const liveRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: liveRunId, companyId: f.companyId, agentId: f.outgoingId,
+      status: "running", runtimeMode: "legacy" });
+    const liveIssues = await newIssues(f, n);
+    const live = await receipts(f, liveIssues, liveRunId, () => ({}), new Date(Date.now() - 60_000));
+    const before = await snapshot(live.map(r => r.id));
+    await strandReady(f);
+    // A new service each pass: nothing carried between passes is needed here.
+    const first = await heartbeatService(db).retryLeaseHandoffReadmits();
+    expect(first.attempted).toBe(1);
+    expect(await runsOn(f, [f.issueId])).toHaveLength(1);
+    await heartbeatService(db).retryLeaseHandoffReadmits();
+    await heartbeatService(db).retryLeaseHandoffReadmits();
+    expect(await runsOn(f, [f.issueId])).toHaveLength(1);
+    expect(await keyedWakes(f, [f.issueId])).toHaveLength(1);
+    // The live run's receipts are untouched, and nothing started for them.
+    expect(await snapshot(live.map(r => r.id))).toEqual(before);
+    expect(await runsOn(f, liveIssues)).toHaveLength(0);
+    expect(await keyedWakes(f, liveIssues)).toHaveLength(0);
+  });
+
+  it("reaches a ready handoff behind 100 finished-run receipts that later gates refuse, and leaves them unchanged", async () => {
+    const f = await seed();
+    const otherRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: otherRunId, companyId: f.companyId, agentId: f.otherId,
+      status: "running", runtimeMode: "legacy" });
+    // Each refused for a different reason, all with the finished outgoing run.
+    const closed = await newIssues(f, 17, { status: "done" });
+    const moved = await newIssues(f, 17, { assigneeAgentId: f.otherId });
+    const owned = await newIssues(f, 16, { executionRunId: otherRunId });
+    const leased = await newIssues(f, 17);
+    const staged = await newIssues(f, 17, { status: "in_review", executionState: {
+      status: "pending", currentStageId: randomUUID(), currentStageType: "review",
+      currentParticipant: { type: "agent", agentId: f.ownerId }, returnAssignee: { type: "agent", agentId: f.outgoingId },
+    } });
+    const superseded = await newIssues(f, 16);
+    const refusedIssues = [...closed, ...moved, ...owned, ...leased, ...staged, ...superseded];
+    expect(refusedIssues).toHaveLength(100);
+    // Leased: each has its own finished run whose environment lease is not released yet.
+    const leasedRuns = new Map(leased.map(issueId => [issueId, randomUUID()]));
+    await db.insert(heartbeatRuns).values(leased.map(issueId => ({ id: leasedRuns.get(issueId)!,
+      companyId: f.companyId, agentId: f.outgoingId, runtimeMode: "legacy", status: "cancelled",
+      errorCode: "issue_reassigned", runnerProfileJson: { adapterDispatch: { adapterType: "hermes_local" } },
+      contextSnapshot: { issueId }, finishedAt: new Date() })));
+    const refused = await receipts(f, refusedIssues, id => leasedRuns.get(id) ?? f.outgoingRunId,
+      id => staged.includes(id) ? { executionStage: { stageId: STAGE, wakeRole: "reviewer", stageType: "review" } } : {});
+    const leases = await db.insert(environmentLeases).values(leased.map(issueId => ({ companyId: f.companyId, issueId,
+      heartbeatRunId: leasedRuns.get(issueId)!, status: "active", provider: "local" }))).returning();
+    // Superseded: half got a later run, half have a wake still queued.
+    await db.insert(heartbeatRuns).values(superseded.slice(0, 8).map(issueId => ({ companyId: f.companyId,
+      agentId: f.ownerId, status: "succeeded", contextSnapshot: { issueId, wakeReason: "issue_commented" },
+      finishedAt: new Date() })));
+    await db.insert(agentWakeupRequests).values(superseded.slice(8).map(issueId => ({ companyId: f.companyId,
+      agentId: f.ownerId, source: "automation", reason: "issue_commented", status: "queued",
+      payload: { issueId } })));
+    const refusedIds = refused.map(r => r.id);
+    const before = await snapshot(refusedIds);
+    const supersededRuns = (await runsOn(f, refusedIssues)).length;
+    await strandReady(f);
+
+    const heartbeat = heartbeatService(db);
+    const passes = [];
+    for (let i = 0; i < 2; i += 1) passes.push(await heartbeat.retryLeaseHandoffReadmits());
+    for (const pass of passes) expect(pass.attempted).toBeLessThanOrEqual(100);
+    expect(await runsOn(f, [f.issueId])).toHaveLength(1);
+    expect(await keyedWakes(f, [f.issueId])).toHaveLength(1);
+    // Later passes go round again and add nothing.
+    for (let i = 0; i < 3; i += 1) await heartbeat.retryLeaseHandoffReadmits();
+    expect(await runsOn(f, [f.issueId])).toHaveLength(1);
+    expect(await keyedWakes(f, [f.issueId])).toHaveLength(1);
+    // Every refused receipt is exactly as it was; nothing started for any of them.
+    expect(await snapshot(refusedIds)).toEqual(before);
+    expect(await runsOn(f, refusedIssues)).toHaveLength(supersededRuns);
+    expect(await keyedWakes(f, refusedIssues)).toHaveLength(0);
+    expect((await runsOn(f, moved)).filter(run => run.agentId === f.otherId)).toHaveLength(0);
+
+    // Going round again reaches the older receipts too: once their own lease
+    // is released, the leased ones are re-admitted, each exactly once.
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "succeeded" })
+      .where(inArray(environmentLeases.id, leases.map(l => l.id)));
+    for (let i = 0; i < 3; i += 1) await heartbeat.retryLeaseHandoffReadmits();
+    expect(await keyedWakes(f, leased)).toHaveLength(leased.length);
+    expect(await runsOn(f, leased)).toHaveLength(leased.length);
+    expect(await keyedWakes(f, [...closed, ...moved, ...owned, ...staged, ...superseded])).toHaveLength(0);
+    expect(await runsOn(f, [f.issueId])).toHaveLength(1);
+  });
+
+  it("reaches a ready handoff behind live-run and refused receipts together", async () => {
+    const f = await seed();
+    const liveRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: liveRunId, companyId: f.companyId, agentId: f.outgoingId,
+      status: "running", runtimeMode: "legacy" });
+    const liveIssues = await newIssues(f, 100);
+    await receipts(f, liveIssues, liveRunId, () => ({}), new Date(Date.now() - 120_000));
+    const closed = await newIssues(f, 150, { status: "done" });
+    await receipts(f, closed, f.outgoingRunId, () => ({}), new Date(Date.now() - 60_000));
+    await strandReady(f);
+    const heartbeat = heartbeatService(db);
+    const passes = [];
+    for (let i = 0; i < 2; i += 1) passes.push(await heartbeat.retryLeaseHandoffReadmits());
+    expect(passes.map(pass => pass.attempted)).toEqual([100, 51]);
+    expect(await runsOn(f, [f.issueId])).toHaveLength(1);
+    expect(await runsOn(f, [...liveIssues, ...closed])).toHaveLength(0);
   });
 });
