@@ -691,6 +691,12 @@ const LEASE_HANDOFF_READMIT_MAX_ATTEMPTS = 3;
 const LEASE_HANDOFF_READMIT_WINDOW_MS = 15 * 60 * 1000;
 /** The interrupted run must have finished; a live run's own cleanup re-admits its handoff. */
 const LEASE_HANDOFF_READMIT_RUN_TERMINAL_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"] as const;
+/** Receipts read per retry pass. Each pass continues after the last one, so a refused receipt cannot hide a newer one. */
+const LEASE_HANDOFF_READMIT_PAGE_SIZE = 100;
+/** A well-formed uuid, checked in SQL before a payload id is cast to one. */
+const UUID_SQL_PATTERN = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+/** Where the last retry pass stopped: the last receipt it read. */
+type LeaseHandoffRetryCursor = { requestedAt: string; id: string };
 
 /**
  * The wake context to re-admit a lease-blocked handoff with, or null to leave it.
@@ -10730,6 +10736,10 @@ export function heartbeatService(
     }
   }
 
+  // In memory only. A new instance or a restart starts from the oldest receipt,
+  // which is safe: every gate applies again on each attempt.
+  let leaseHandoffRetryCursor: LeaseHandoffRetryCursor | null = null;
+
   /**
    * Retry lease-blocked handoffs that the cleanup hook could not deliver.
    *
@@ -10738,15 +10748,33 @@ export function heartbeatService(
    * between the cancel and the cleanup. It considers only recent receipts whose
    * interrupted run has finished, and sends each through the same locked
    * selection and admission as the hook, so every gate applies again.
+   *
+   * Work per pass is bounded by the page size. The finished-run filter runs in
+   * the query, before the limit, so receipts of runs that are still live never
+   * take a place on the page. Receipts that a later gate refuses (issue moved,
+   * stage changed, lease still held, a later run) are left exactly as they are;
+   * the next pass continues after the last one it read, so they cannot hide a
+   * newer receipt. A short page starts the next pass from the oldest again.
    */
   async function retryLeaseHandoffReadmits(now = new Date()) {
     if (shutdownInProgress || (await getSchedulingSuppression()).suppressed) return { attempted: 0 };
     const since = new Date(now.getTime() - LEASE_HANDOFF_READMIT_WINDOW_MS);
-    const receipts = await db.select({
+    const interruptedRunId = sql`case when ${agentWakeupRequests.payload}->>'interruptedRunId' ~* ${UUID_SQL_PATTERN}
+      then (${agentWakeupRequests.payload}->>'interruptedRunId')::uuid end`;
+    const page = (after: LeaseHandoffRetryCursor | null) => db.select({
+      id: agentWakeupRequests.id,
+      // Text keeps the full microsecond value, so the cursor is exact.
+      requestedAt: sql<string>`${agentWakeupRequests.requestedAt}::text`,
       companyId: agentWakeupRequests.companyId,
       issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
-      runId: sql<string | null>`${agentWakeupRequests.payload}->>'interruptedRunId'`,
-    }).from(agentWakeupRequests).where(and(
+      runId: heartbeatRuns.id,
+      runCompanyId: heartbeatRuns.companyId,
+      runAgentId: heartbeatRuns.agentId,
+    }).from(agentWakeupRequests).innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, interruptedRunId),
+      eq(heartbeatRuns.companyId, agentWakeupRequests.companyId),
+      inArray(heartbeatRuns.status, [...LEASE_HANDOFF_READMIT_RUN_TERMINAL_STATUSES]),
+    )).where(and(
       eq(agentWakeupRequests.status, "skipped"),
       eq(agentWakeupRequests.reason, "execution_reconciliation_required"),
       gte(agentWakeupRequests.requestedAt, since),
@@ -10755,28 +10783,30 @@ export function heartbeatService(
       sql`${agentWakeupRequests.payload}->'executionWait'->>'readmittedAt' is null`,
       sql`coalesce((${agentWakeupRequests.payload}->'executionWait'->>'readmitAttempts')::int, 0) < ${LEASE_HANDOFF_READMIT_MAX_ATTEMPTS}`,
       sql`${agentWakeupRequests.payload}->${DEFERRED_WAKE_CONTEXT_KEY}->>'wakeReason' is not null`,
-      sql`${agentWakeupRequests.payload}->>'interruptedRunId' is not null`,
       or(isNull(agentWakeupRequests.idempotencyKey),
         sql`${agentWakeupRequests.idempotencyKey} not like ${`${LEASE_HANDOFF_READMIT_KEY_PREFIX}%`}`),
-    )).orderBy(agentWakeupRequests.requestedAt).limit(100);
-    const runIds = [...new Set(receipts.map(row => row.runId).filter((id): id is string => isUuidLike(id)))];
-    if (runIds.length === 0) return { attempted: 0 };
-    const runs = new Map((await db.select({
-      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-    }).from(heartbeatRuns).where(and(
-      inArray(heartbeatRuns.id, runIds),
-      inArray(heartbeatRuns.status, [...LEASE_HANDOFF_READMIT_RUN_TERMINAL_STATUSES]),
-    ))).map(run => [run.id, run]));
+      after
+        ? sql`(${agentWakeupRequests.requestedAt}, ${agentWakeupRequests.id}) > (${after.requestedAt}::timestamptz, ${after.id}::uuid)`
+        : undefined,
+    )).orderBy(agentWakeupRequests.requestedAt, agentWakeupRequests.id).limit(LEASE_HANDOFF_READMIT_PAGE_SIZE);
+    const resumed = leaseHandoffRetryCursor;
+    let receipts = await page(resumed);
+    // The end of the list was reached last time: start again from the oldest.
+    if (receipts.length === 0 && resumed) receipts = await page(null);
+    const last = receipts[receipts.length - 1];
+    leaseHandoffRetryCursor = receipts.length === LEASE_HANDOFF_READMIT_PAGE_SIZE && last
+      ? { requestedAt: last.requestedAt, id: last.id }
+      : null;
     const seen = new Set<string>();
     let attempted = 0;
     for (const receipt of receipts) {
       if (shutdownInProgress) break;
-      const run = receipt.runId ? runs.get(receipt.runId) : undefined;
-      if (!run || run.companyId !== receipt.companyId || !receipt.issueId || !isUuidLike(receipt.issueId)) continue;
-      const key = `${run.id}:${receipt.issueId}`;
+      if (receipt.runCompanyId !== receipt.companyId || !receipt.issueId || !isUuidLike(receipt.issueId)) continue;
+      const key = `${receipt.runId}:${receipt.issueId}`;
       if (seen.has(key)) continue;
       seen.add(key);
       attempted += 1;
+      const run = { id: receipt.runId, companyId: receipt.runCompanyId, agentId: receipt.runAgentId };
       await readmitLeaseBlockedHandoffs(run, receipt.issueId).catch(err => {
         logger.error({ err, runId: run.id }, "failed to retry a handoff blocked by lease cleanup");
       });
