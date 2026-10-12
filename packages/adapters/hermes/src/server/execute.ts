@@ -30,7 +30,9 @@ import type {
 import {
   runChildProcess,
   buildPaperclipEnv,
+  buildAgentIdentityEnv,
   buildRuntimeToolsEnv,
+  isForbiddenConfigEnvKey,
   renderTemplate,
   ensureAbsoluteDirectory,
   DEFAULT_PAPERCLIP_AGENT_PROMPT_TEMPLATE,
@@ -503,6 +505,16 @@ export async function execute(
     ...buildPaperclipEnv(ctx.agent, ctx.agentIdentity),
     ...buildRuntimeToolsEnv(ctx.runtimeTools),
   };
+
+  // Server-only authority (signing roots, the secrets key) is never a worker
+  // input, whether inherited from the server's environment or bound in config;
+  // runChildProcess withholds it again at launch (MER-806).
+  for (const key of Object.keys(env)) {
+    if (isForbiddenConfigEnvKey(key)) delete env[key];
+  }
+  // The run's own agent identity (upstream #15352) is forbidden from config
+  // and inheritance, but Paperclip minted it for this run: restore it.
+  Object.assign(env, buildAgentIdentityEnv(ctx.agentIdentity));
 
   // Scope the overlay to this child process. Read the current bundle on every
   // invocation; never infer its availability from a persisted session ID.
