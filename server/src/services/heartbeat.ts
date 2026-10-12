@@ -684,6 +684,13 @@ const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 /** Open statuses admission accepts for a handoff re-admitted after lease cleanup. */
 const LEASE_HANDOFF_READMIT_STATUSES = ["todo", "in_progress", "in_review", "blocked"] as const;
+const LEASE_HANDOFF_READMIT_KEY_PREFIX = "lease-handoff-readmit:";
+/** Attempts at re-admitting one lease-blocked handoff receipt, across the cleanup hook and retries. */
+const LEASE_HANDOFF_READMIT_MAX_ATTEMPTS = 3;
+/** Only receipts this recent are retried; older ones predate the retry pass or were already seen. */
+const LEASE_HANDOFF_READMIT_WINDOW_MS = 15 * 60 * 1000;
+/** The interrupted run must have finished; a live run's own cleanup re-admits its handoff. */
+const LEASE_HANDOFF_READMIT_RUN_TERMINAL_STATUSES = ["succeeded", "interrupted", "failed", "cancelled", "timed_out"] as const;
 
 /**
  * The wake context to re-admit a lease-blocked handoff with, or null to leave it.
@@ -3756,6 +3763,12 @@ interface WakeupOptions {
   queuedCommentInterruptId?: string;
   /** Internal delivery of an existing undelivered user comment. */
   queuedCommentRequestId?: string;
+  /**
+   * Server-owned re-admission of a lease-blocked handoff receipt; never accepted
+   * from API payloads. Admission stamps that receipt in its issue-locked
+   * transaction and adds nothing once it is stamped.
+   */
+  leaseHandoffReceiptId?: string;
   /** Exact failed run selected by an authenticated board Retry request. */
   failedRunId?: string | null;
   durableChatRequest?: DurableChatWakeupRequest;
@@ -10606,7 +10619,12 @@ export function heartbeatService(
    * request, is stored as a terminal `skipped` execution wait. Nothing retries
    * it, so the new assignee never starts. This runs after the lease release,
    * finds the receipt that names this run as its `interruptedRunId`, and sends
-   * it through ordinary admission once. Every admission gate still applies.
+   * it through ordinary admission. Every admission gate still applies.
+   *
+   * Admission stamps the receipt inside its own issue-locked transaction, so
+   * the stamp and the new wake commit or roll back together. A failed attempt
+   * leaves the receipt unstamped for `retryLeaseHandoffReadmits`, and a second
+   * or delayed attempt finds the stamp and adds nothing.
    */
   async function readmitLeaseBlockedHandoffs(
     run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId">,
@@ -10641,14 +10659,25 @@ export function heartbeatService(
       )).orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
       const receipt = receipts[0];
       if (!receipt) return [];
+      // A re-admission that met a new block is a different wait, not this one.
+      if (receipt.idempotencyKey?.startsWith(LEASE_HANDOFF_READMIT_KEY_PREFIX)) return [];
+      const executionWait = parseObject(parseObject(receipt.payload).executionWait);
+      const attempts = Number(executionWait.readmitAttempts ?? 0);
+      if (!Number.isFinite(attempts) || attempts >= LEASE_HANDOFF_READMIT_MAX_ATTEMPTS) return [];
       const context = leaseHandoffWakeContext(receipt, issueId);
       if (!context) return [];
-      // A stage handoff must still wait on the same stage and participant.
+      // A stage handoff must still wait on the same stage, for the same owner.
       const stage = parseObject(parseObject(receipt.payload).executionStage);
       if (readNonEmptyString(stage.stageId)) {
         const state = parseObject(issue.executionState);
-        if (state.status !== "pending" || state.currentStageId !== stage.stageId ||
-            parseObject(state.currentParticipant).agentId !== ownerId) return [];
+        if (state.currentStageId !== stage.stageId) return [];
+        if (stage.wakeRole === "executor") {
+          // A changes-requested return goes back to the stage's return assignee;
+          // the reviewer stays the current participant.
+          if (state.status !== "changes_requested" ||
+              parseObject(state.returnAssignee).agentId !== ownerId) return [];
+        } else if (state.status !== "pending" ||
+                   parseObject(state.currentParticipant).agentId !== ownerId) return [];
       }
       // Anything the owner has received since supersedes this receipt.
       const [later] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -10666,18 +10695,14 @@ export function heartbeatService(
       )).limit(1);
       if (pendingWake) return [];
       if (await getExecutionBlocker(tx as unknown as Db, run.companyId, issueId)) return [];
-      // Claim before admission so a concurrent cleanup cannot admit it twice.
-      const [claimed] = await tx.update(agentWakeupRequests).set({
+      // Count the attempt. The receipt is stamped by admission itself, below.
+      await tx.update(agentWakeupRequests).set({
         updatedAt: new Date(),
-        payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,readmittedAt}', to_jsonb(${new Date().toISOString()}::text))`,
-      }).where(and(
-        eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, run.companyId),
-        eq(agentWakeupRequests.status, "skipped"),
-        sql`${agentWakeupRequests.payload}->'executionWait'->>'readmittedAt' is null`,
-      )).returning({ id: agentWakeupRequests.id });
-      return claimed ? [{ receipt, context, ownerId, statusVersion: issue.statusVersion }] : [];
+        payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,readmitAttempts}', to_jsonb(${attempts + 1}::int))`,
+      }).where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, run.companyId)));
+      return [{ receipt, context, ownerId, statusVersion: issue.statusVersion, attempt: attempts + 1 }];
     });
-    for (const { receipt, context, ownerId, statusVersion } of claims) {
+    for (const { receipt, context, ownerId, statusVersion, attempt } of claims) {
       const { executionWait: _receipt, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...payload } =
         parseObject(receipt.payload);
       try {
@@ -10692,12 +10717,71 @@ export function heartbeatService(
           // The task was read under the lock above. Admission refuses it if the
           // owner, status or status version changed before the wake is queued.
           issueStateGuard: { assigneeAgentId: ownerId, statuses: [...LEASE_HANDOFF_READMIT_STATUSES], statusVersion },
-          idempotencyKey: `lease-handoff-readmit:${receipt.id}`,
+          idempotencyKey: `${LEASE_HANDOFF_READMIT_KEY_PREFIX}${receipt.id}`,
+          leaseHandoffReceiptId: receipt.id,
         });
       } catch (err) {
-        logger.warn({ err, wakeId: receipt.id, runId: run.id }, "failed to re-admit a handoff blocked by lease cleanup");
+        logger.warn({ err, wakeId: receipt.id, runId: run.id, attempt,
+          finalAttempt: attempt >= LEASE_HANDOFF_READMIT_MAX_ATTEMPTS },
+        attempt >= LEASE_HANDOFF_READMIT_MAX_ATTEMPTS
+          ? "giving up re-admitting a handoff blocked by lease cleanup"
+          : "failed to re-admit a handoff blocked by lease cleanup; it will be retried");
       }
     }
+  }
+
+  /**
+   * Retry lease-blocked handoffs that the cleanup hook could not deliver.
+   *
+   * The cleanup hook is the first trigger. This pass covers an admission that
+   * failed, a cleanup that ran while scheduling was suppressed, and a restart
+   * between the cancel and the cleanup. It considers only recent receipts whose
+   * interrupted run has finished, and sends each through the same locked
+   * selection and admission as the hook, so every gate applies again.
+   */
+  async function retryLeaseHandoffReadmits(now = new Date()) {
+    if (shutdownInProgress || (await getSchedulingSuppression()).suppressed) return { attempted: 0 };
+    const since = new Date(now.getTime() - LEASE_HANDOFF_READMIT_WINDOW_MS);
+    const receipts = await db.select({
+      companyId: agentWakeupRequests.companyId,
+      issueId: sql<string | null>`${agentWakeupRequests.payload}->>'issueId'`,
+      runId: sql<string | null>`${agentWakeupRequests.payload}->>'interruptedRunId'`,
+    }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.status, "skipped"),
+      eq(agentWakeupRequests.reason, "execution_reconciliation_required"),
+      gte(agentWakeupRequests.requestedAt, since),
+      sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+      sql`${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' is null`,
+      sql`${agentWakeupRequests.payload}->'executionWait'->>'readmittedAt' is null`,
+      sql`coalesce((${agentWakeupRequests.payload}->'executionWait'->>'readmitAttempts')::int, 0) < ${LEASE_HANDOFF_READMIT_MAX_ATTEMPTS}`,
+      sql`${agentWakeupRequests.payload}->${DEFERRED_WAKE_CONTEXT_KEY}->>'wakeReason' is not null`,
+      sql`${agentWakeupRequests.payload}->>'interruptedRunId' is not null`,
+      or(isNull(agentWakeupRequests.idempotencyKey),
+        sql`${agentWakeupRequests.idempotencyKey} not like ${`${LEASE_HANDOFF_READMIT_KEY_PREFIX}%`}`),
+    )).orderBy(agentWakeupRequests.requestedAt).limit(100);
+    const runIds = [...new Set(receipts.map(row => row.runId).filter((id): id is string => isUuidLike(id)))];
+    if (runIds.length === 0) return { attempted: 0 };
+    const runs = new Map((await db.select({
+      id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    }).from(heartbeatRuns).where(and(
+      inArray(heartbeatRuns.id, runIds),
+      inArray(heartbeatRuns.status, [...LEASE_HANDOFF_READMIT_RUN_TERMINAL_STATUSES]),
+    ))).map(run => [run.id, run]));
+    const seen = new Set<string>();
+    let attempted = 0;
+    for (const receipt of receipts) {
+      if (shutdownInProgress) break;
+      const run = receipt.runId ? runs.get(receipt.runId) : undefined;
+      if (!run || run.companyId !== receipt.companyId || !receipt.issueId || !isUuidLike(receipt.issueId)) continue;
+      const key = `${run.id}:${receipt.issueId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      attempted += 1;
+      await readmitLeaseBlockedHandoffs(run, receipt.issueId).catch(err => {
+        logger.error({ err, runId: run.id }, "failed to retry a handoff blocked by lease cleanup");
+      });
+    }
+    return { attempted };
   }
 
   async function hasUnsafeTextProjectionDatabase() {
@@ -19974,6 +20058,11 @@ export function heartbeatService(
   }
 
   async function reconcileStrandedAssignedIssues() {
+    // A lease-blocked handoff whose re-admission did not land is retried
+    // here, on startup and on each scheduler tick.
+    await retryLeaseHandoffReadmits().catch(err => {
+      logger.error({ err }, "failed to retry handoffs blocked by lease cleanup");
+    });
     return recovery.reconcileStrandedAssignedIssues({
       issueCreatedAtGte: await getWorktreeExecutionCutoff(),
     });
@@ -27441,6 +27530,9 @@ export function heartbeatService(
       }
     }
 
+    // A handoff re-admission is only ever admitted under its issue's lock.
+    if (opts.leaseHandoffReceiptId !== undefined && !issueId) return null;
+
     if (issueId) {
       // Mention-triggered wakes can request input from another agent, but they must
       // still respect the issue execution lock so a second agent cannot start on the
@@ -27454,6 +27546,34 @@ export function heartbeatService(
           await tx.execute(
             sql`select id from issues where id = ${issueId} and company_id = ${agent.companyId} for update`,
           );
+
+          if (opts.leaseHandoffReceiptId !== undefined) {
+            // Re-admission of a lease-blocked handoff receipt. Every attempt (the
+            // cleanup hook's, a retry's, or one delayed past both) takes this lock.
+            // The receipt is stamped here, so the stamp and the new wake commit or
+            // roll back together, and an attempt that finds it stamped, or finds a
+            // wake already admitted under its key, adds nothing.
+            const receiptId = opts.leaseHandoffReceiptId;
+            if (opts.idempotencyKey !== `${LEASE_HANDOFF_READMIT_KEY_PREFIX}${receiptId}`) {
+              return { kind: "skipped" as const };
+            }
+            const [admitted] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+              eq(agentWakeupRequests.idempotencyKey, opts.idempotencyKey),
+              ne(agentWakeupRequests.status, "skipped"),
+            )).limit(1);
+            const [stamped] = await tx.update(agentWakeupRequests).set({
+              updatedAt: new Date(),
+              payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,readmittedAt}', to_jsonb(${new Date().toISOString()}::text))`,
+            }).where(and(
+              eq(agentWakeupRequests.id, receiptId), eq(agentWakeupRequests.companyId, agent.companyId),
+              eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "skipped"),
+              eq(agentWakeupRequests.reason, "execution_reconciliation_required"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+              sql`${agentWakeupRequests.payload}->'executionWait'->>'readmittedAt' is null`,
+            )).returning({ id: agentWakeupRequests.id });
+            if (!stamped || admitted) return { kind: "deferred" as const };
+          }
 
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
@@ -30428,6 +30548,7 @@ export function heartbeatService(
     resumeQueuedCommentInterrupt,
     resumeExecutionWaitComments,
     readmitLeaseBlockedHandoffs,
+    retryLeaseHandoffReadmits,
 
     sweepStaleIssueLocks,
 
