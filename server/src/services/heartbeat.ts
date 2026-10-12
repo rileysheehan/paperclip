@@ -693,6 +693,12 @@ const LIVENESS_BOOKKEEPING_ACTIVITY_ACTIONS = [
 const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 /** Open statuses admission accepts for a handoff re-admitted after lease cleanup. */
 const LEASE_HANDOFF_READMIT_STATUSES = ["todo", "in_progress", "in_review", "blocked"] as const;
+/**
+ * Statuses a saved queued-comment continuation may be admitted on. The periodic
+ * interrupt retry selects only queues whose issue still meets this guard, so a
+ * done, cancelled or reassigned issue keeps its queue without a receipt per tick.
+ */
+const QUEUED_COMMENT_RESUME_STATUSES = ["todo", "in_progress", "in_review", "blocked"] as const;
 
 /**
  * The wake context to re-admit a lease-blocked handoff with, or null to leave it.
@@ -10663,7 +10669,7 @@ export function heartbeatService(
           }, commentIds),
       requestedByActorType: "user", requestedByActorId: actorId,
       ...(interrupted ? { queuedCommentInterruptId: queueId } : { queuedCommentRequestId: queueId }),
-      issueStateGuard: { assigneeAgentId: wake.agentId, statuses: ["todo", "in_progress", "in_review", "blocked"] },
+      issueStateGuard: { assigneeAgentId: wake.agentId, statuses: [...QUEUED_COMMENT_RESUME_STATUSES] },
       idempotencyKey: `queued-comment-${interrupted ? "interrupt" : "delivery"}:${queueId}`,
     }, queueId);
   }
@@ -19878,8 +19884,15 @@ export function heartbeatService(
     if ((await getSchedulingSuppression()).suppressed) return;
     await resumeExecutionWaitComments();
     const cutoff = await getWorktreeExecutionCutoff();
+    // Retry only what admission could accept now. A queue on a done, cancelled
+    // or reassigned issue stays deferred with its history; it is not re-offered
+    // every tick to be refused, and it resumes if the issue becomes eligible again.
     const pendingInterrupts = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
       .from(agentWakeupRequests).innerJoin(companies, eq(companies.id, agentWakeupRequests.companyId))
+      .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
+        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`,
+        eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
+        inArray(issues.status, [...QUEUED_COMMENT_RESUME_STATUSES])))
       .where(and(eq(agentWakeupRequests.status, "deferred_issue_execution"),
         eq(companies.status, "active"),
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
