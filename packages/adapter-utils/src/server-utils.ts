@@ -171,9 +171,54 @@ export function isPaperclipRuntimeEnvKey(key: string): boolean {
 // and a configured copy can exceed OS process-launch limits.
 // Other PAPERCLIP_*-named config keys are allowed as long as Paperclip has
 // not assigned the same key for the run (runtime vars always win).
+// Server-only authority (below) is never accepted from config either.
 export function isForbiddenConfigEnvKey(key: string): boolean {
-  return key === "PAPERCLIP_API_KEY" || key === "PAPERCLIP_WAKE_PAYLOAD_JSON" ||
-    AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase());
+  return (
+    key === "PAPERCLIP_API_KEY" ||
+    key === "PAPERCLIP_WAKE_PAYLOAD_JSON" ||
+    AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase()) ||
+    isServerOnlyAuthorityEnvKey(key)
+  );
+}
+
+// Server-only authority: values the Paperclip server itself signs, verifies or
+// decrypts with. No agent process needs one; the run's own bearer
+// (PAPERCLIP_API_KEY) is the only Paperclip credential a worker receives. They
+// are withheld from every child, whether inherited from the server's
+// environment, bound in adapter/environment config, or merged in later.
+// Not here on purpose: run-scoped values Paperclip mints for the run
+// (PAPERCLIP_API_KEY, PAPERCLIP_RUNTIME_TOOLS_TOKEN, the GitHub broker/bridge
+// tokens) and provider credentials an operator binds for the agent.
+const SERVER_ONLY_AUTHORITY_ENV_KEYS: ReadonlySet<string> = new Set([
+  "PAPERCLIP_AGENT_JWT_SECRET", // agent run JWT signing/verification root
+  "PAPERCLIP_TOOL_ACTION_SIGNING_SECRET", // tool-action argument signatures
+  "PAPERCLIP_DECISION_SIGNING_SECRET", // decision signatures
+  "PAPERCLIP_WORKSPACE_HANDOFF_SECRET", // workspace login handoff
+  "BETTER_AUTH_SECRET", // board session signing (also the JWT fallback)
+  "PAPERCLIP_SECRETS_MASTER_KEY", // local encrypted secrets provider key
+  "PAPERCLIP_SECRETS_MASTER_KEY_FILE", // where that key is kept
+  "PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", // cloud tenant server credential
+  "PAPERCLIP_DEV_SERVER_STATUS_TOKEN", // dev-server status credential
+  "PAPERCLIP_TOOL_OAUTH_CLIENT_SECRET", // tool OAuth client secret
+  "PAPERCLIP_TELEMETRY_BACKEND_TOKEN", // telemetry backend credential
+  "PAPERCLIP_FEEDBACK_EXPORT_BACKEND_TOKEN", // feedback export credential
+]);
+
+export function isServerOnlyAuthorityEnvKey(key: string): boolean {
+  return SERVER_ONLY_AUTHORITY_ENV_KEYS.has(key.toUpperCase());
+}
+
+/** Removes server-only authority from `env` in place; returns the removed names. */
+export function stripServerOnlyAuthorityEnv(
+  env: Record<string, string | undefined>,
+): string[] {
+  const removed: string[] = [];
+  for (const key of Object.keys(env)) {
+    if (!isServerOnlyAuthorityEnvKey(key)) continue;
+    delete env[key];
+    removed.push(key);
+  }
+  return removed;
 }
 const PAPERCLIP_SKILL_ROOT_RELATIVE_CANDIDATES = [
   "../../skills",
@@ -3653,6 +3698,7 @@ export function sanitizeInheritedPaperclipEnv(
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
   delete env.PAPERCLIPAI_CMD;
+  stripServerOnlyAuthorityEnv(env);
   for (const key of Object.keys(env)) {
     if (AGENT_IDENTITY_ENV_KEYS.includes(key.toUpperCase())) {
       delete env[key];
@@ -4870,9 +4916,14 @@ export async function runChildProcess(
     opts.onLogError ??
     ((err, id, msg) => console.warn({ err, runId: id }, msg));
   return new Promise<RunProcessResult>((resolve, reject) => {
+    // An adapter may hand over a full copy of the server's environment (or a
+    // config binding may name a server secret): withhold server-only
+    // authority from the caller's env too, including what goes to a remote.
+    const callerEnv: Record<string, string> = { ...opts.env };
+    stripServerOnlyAuthorityEnv(callerEnv);
     const rawMerged: NodeJS.ProcessEnv = {
       ...sanitizeInheritedPaperclipEnv(process.env),
-      ...opts.env,
+      ...callerEnv,
     };
 
     // Strip Claude Code nesting-guard env vars so spawned `claude` processes
@@ -4912,7 +4963,7 @@ export async function runChildProcess(
     }
     void resolveSpawnTarget(command, args, opts.cwd, mergedEnv, {
       remoteExecution: opts.remoteExecution ?? null,
-      remoteEnv: opts.remoteExecution ? opts.env : null,
+      remoteEnv: opts.remoteExecution ? callerEnv : null,
       localProcessSandbox: opts.localProcessSandbox ?? null,
     })
       .then((target) => {
@@ -4921,6 +4972,9 @@ export async function runChildProcess(
         for (const [key, value] of Object.entries(childEnv)) {
           if (value === undefined) delete childEnv[key];
         }
+        // Last check before launch: nothing the spawn target merged in may
+        // carry server-only authority either.
+        stripServerOnlyAuthorityEnv(childEnv);
         const child = spawn(target.command, target.args, {
           cwd: target.cwd ?? opts.cwd,
           env: childEnv,
