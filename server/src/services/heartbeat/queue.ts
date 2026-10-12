@@ -43,6 +43,7 @@ import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
+  QUEUED_COMMENT_RESUME_STATUSES,
   mergeCoalescedContextSnapshot,
   enrichWakeContextSnapshot,
   hasInteractionContinuationWakeContext,
@@ -2216,8 +2217,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if ((await getSchedulingSuppression()).suppressed) return;
     await resumeExecutionWaitComments(scope);
     const cutoff = await getWorktreeExecutionCutoff();
+    // Retry only what admission could accept now. A queue on a cancelled
+    // or reassigned issue stays deferred with its history; it is not re-offered
+    // every tick to be refused, and it resumes if the issue becomes eligible again.
     const pendingInterrupts = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
       .from(agentWakeupRequests).innerJoin(companies, eq(companies.id, agentWakeupRequests.companyId))
+      .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
+        sql`${issues.id}::text = ${agentWakeupRequests.payload}->>'issueId'`,
+        eq(issues.assigneeAgentId, agentWakeupRequests.agentId),
+        // Every row here is an interrupt, which admission also accepts on a done issue.
+        inArray(issues.status, [...QUEUED_COMMENT_RESUME_STATUSES, "done"])))
       .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
         scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
         eq(agentWakeupRequests.status, "deferred_issue_execution"),
