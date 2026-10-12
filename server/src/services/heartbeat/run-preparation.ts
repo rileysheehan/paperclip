@@ -808,6 +808,13 @@ export async function resolveRunScopedMentionedSkillKeys(input: {
 }
 
 
+/**
+ * Statuses a saved queued-comment continuation may be admitted on. The periodic
+ * interrupt retry selects only queues whose issue still meets this guard, so a
+ * done, cancelled or reassigned issue keeps its queue without a receipt per tick.
+ */
+export const QUEUED_COMMENT_RESUME_STATUSES = ["todo", "in_progress", "in_review", "blocked"] as const;
+
 export interface WakeupOptions {
   /** Set only by authenticated board wake routes; never copied from caller payloads. */
   manualUserWake?: boolean;
