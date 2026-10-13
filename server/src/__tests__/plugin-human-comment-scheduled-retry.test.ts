@@ -211,6 +211,16 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
         ...(input.extraContext ?? {}),
       },
     });
+    if (input.status === "scheduled_retry") {
+      // Mirror heartbeat.ts's scheduling receipt on the failed parent. This
+      // remains historical evidence after the retry starts or finishes.
+      await db.insert(heartbeatRunEvents).values({
+        companyId: input.companyId, runId: failedRunId, agentId: input.agentId,
+        seq: 1, eventType: "lifecycle", stream: "system", level: "warn",
+        message: "Scheduled bounded retry 1/3 for fixture",
+        payload: { retryRunId, scheduledRetryAt: new Date(Date.now() + input.dueInMs).toISOString() },
+      });
+    }
     await db.update(agentWakeupRequests).set({ runId: retryRunId }).where(eq(agentWakeupRequests.id, retryWakeId));
     return retryRunId;
   }
@@ -626,6 +636,55 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
     expect(deferredRow?.[1]?.[1]).toMatchObject({ wakeStatus: "deferred_issue_execution", broughtForward: true });
     const report = checker.report(rows, Date.now() + 6 * 60 * 1000, 5 * 60 * 1000, 60 * 60 * 1000, "2026-01-01T00:00:00Z");
     expect(report.flagged).toBe(0);
+  });
+
+  it("checker (exact SQL): an already-queued retry was never parked at reply arrival", async () => {
+    const f = await seedParkedRetry({ retryStatus: "queued" });
+    const c = await f.services.issues.createComment({ issueId: f.issueId, companyId: f.companyId, body: "any news", actorUserId: f.humanUserId });
+    expect((await run(f.retryRunId)).status).toBe("queued");
+    expect(hooks.promoteCalls).toBe(0);
+    expect(await decisions(f.issueId)).toHaveLength(0);
+    const row = (await checkerRows()).find((r) => r.comment_id === c.id)!;
+    expect(row.parked_run_id).toBeNull();
+    expect(checker.classify(row, new Date(row.wake_at as string).getTime() + 6 * 60000, 5 * 60000, 60 * 60000)).toBeNull();
+  });
+
+  it("checker (exact SQL): real promotion before the reply excludes queued and later completed retries", async () => {
+    const f = await seedParkedRetry();
+    await db.update(heartbeatRuns).set({ scheduledRetryAt: new Date(Date.now() - 60000) }).where(eq(heartbeatRuns.id, f.retryRunId));
+    await heartbeatService(db).promoteDueScheduledRetries();
+    expect((await run(f.retryRunId)).status).toBe("queued");
+    hooks.promoteCalls = 0;
+    const c = await f.services.issues.createComment({ issueId: f.issueId, companyId: f.companyId, body: "any news", actorUserId: f.humanUserId });
+    expect(hooks.promoteCalls).toBe(0);
+    expect(await decisions(f.issueId)).toHaveLength(0);
+    let row = (await checkerRows()).find((r) => r.comment_id === c.id)!;
+    expect(row.parked_run_id).toBeNull();
+    const t = new Date(row.wake_at as string).getTime();
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(t + 30000), finishedAt: new Date(t + 60000) }).where(eq(heartbeatRuns.id, f.retryRunId));
+    row = (await checkerRows()).find((r) => r.comment_id === c.id)!;
+    expect(row.parked_run_id).toBeNull();
+    expect(checker.classify(row, t + 6 * 60000, 5 * 60000, 60 * 60000)).toBeNull();
+  });
+
+  it("checker (exact SQL): genuinely parked replies remain in scope after promotion and completion", async () => {
+    const f = await seedParkedRetry();
+    const c = await f.services.issues.createComment({ issueId: f.issueId, companyId: f.companyId, body: "try", actorUserId: f.humanUserId });
+    expect((await run(f.retryRunId)).status).toBe("queued");
+    let row = (await checkerRows()).find((r) => r.comment_id === c.id)!;
+    expect(row.parked_run_id).toBe(f.retryRunId);
+    const t = new Date(row.wake_at as string).getTime();
+    await db.update(heartbeatRuns).set({ status: "succeeded", startedAt: new Date(t + 30000), finishedAt: new Date(t + 60000) }).where(eq(heartbeatRuns.id, f.retryRunId));
+    // Drop the fix-specific receipts: scheduler lifecycle evidence alone must
+    // preserve completed historical retries, including pre-install misses.
+    await db.delete(heartbeatRunEvents).where(sql`${heartbeatRunEvents.payload}->>'commentId' = ${c.id}`);
+    await db.delete(activityLog).where(sql`${activityLog.details}->>'commentId' = ${c.id} and ${activityLog.action} = 'issue.scheduled_retry_retry_now'`);
+    row = (await checkerRows()).find((r) => r.comment_id === c.id)!;
+    expect(row.parked_run_id).toBe(f.retryRunId);
+    expect(checker.classify(row, t + 6 * 60000, 5 * 60000, 60 * 60000)[0]).toBe("served");
+    await db.update(heartbeatRuns).set({ startedAt: new Date(t + 83 * 60000), finishedAt: new Date(t + 84 * 60000) }).where(eq(heartbeatRuns.id, f.retryRunId));
+    row = (await checkerRows()).find((r) => r.comment_id === c.id)!;
+    expect(checker.classify(row, t + 120 * 60000, 5 * 60000, 60 * 60000)[0]).toBe("unjudged");
   });
 
   it("checker (exact SQL): a reply the fix never decided on is flagged; one started within grace is served", async () => {
