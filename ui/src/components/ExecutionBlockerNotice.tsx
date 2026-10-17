@@ -1,3 +1,4 @@
+import { SettledLegacyReconciliation } from "./SettledLegacyReconciliation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { ExecutionBlocker } from "@paperclipai/shared";
 import { agentsApi } from "../api/agents";
@@ -6,7 +7,8 @@ import { queryKeys } from "../lib/queryKeys";
 import { Button } from "./ui/button";
 import { Link } from "../lib/router";
 
-export function ExecutionBlockerNotice({ companyId, issueId, blocker, onRetried }: {
+export function ExecutionBlockerNotice({ companyId, issueId, blocker, boardUserId, onRetried }: {
+  boardUserId?: string | null;
   companyId: string;
   issueId: string;
   blocker: ExecutionBlocker;
@@ -53,6 +55,12 @@ export function ExecutionBlockerNotice({ companyId, issueId, blocker, onRetried 
           {retry.isPending ? "Starting…" : blocker.canContinue ? "Continue" : "Retry"}
         </Button>
       )}
+      {boardUserId && blocker.recoveryActionId && blocker.runId &&
+        blocker.cause === "legacy_execution_requires_reconciliation" && blocker.runStatus === "cancelled" &&
+        !blocker.canContinue && !blocker.canRetry && (
+          <SettledLegacyReconciliation key={`${issueId}:${blocker.recoveryActionId}:${blocker.runId}:${boardUserId}`}
+            issueId={issueId} blocker={blocker} onResolved={onRetried} />
+        )}
       {retry.isError && (
         <p role="alert" className="w-full text-destructive">{retry.error.message}</p>
       )}

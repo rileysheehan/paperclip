@@ -159,6 +159,20 @@ function issueListSearchParams(filters?: IssueListFilters) {
   return params;
 }
 
+export interface SettledLegacyReconciliationContext {
+  issueId: string;
+  actionId: string;
+  runId: string;
+  ownerAgentId: string;
+  actionUpdatedAt: string;
+  issueUpdatedAt: string;
+  run: { status: string; errorCode?: string | null; processPid: number | null; processGroupId: number | null;
+    startedAt: string | null; finishedAt: string | null };
+  leases: Array<{ id: string; status: string; releasedAt: string | null }>;
+  events: Array<{ type: string; at: string }>;
+  workspaceRepairRequired: boolean;
+}
+
 export const issuesApi = {
   /** Fetch every page for bounded task-detail relations, not just the default first page. */
   listAll: async (companyId: string, filters: Omit<IssueListFilters, "limit" | "offset" | "sortField" | "sortDir" | "afterId" | "attention">, options?: RequestOptions): Promise<Issue[]> => {
@@ -276,6 +290,8 @@ export const issuesApi = {
     ),
   retryWorkspaceExport: (id: string, data: { actionId: string; runId: string; repairNote: string }) =>
     api.post<{ runId: string; resultId: string; leaseId: string; status: "queued" }>(`/issues/${id}/recovery-actions/retry-workspace-export`, data),
+  reconciliationContext: (id: string, actionId: string) =>
+    api.get<SettledLegacyReconciliationContext>(`/issues/${id}/recovery-actions/${actionId}/reconciliation-context`),
   resolveRecoveryAction: (
     id: string,
     data: {
