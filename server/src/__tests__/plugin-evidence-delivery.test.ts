@@ -239,6 +239,107 @@ describe("server-owned evidence comment and same-comment continuation", () => {
     expect(await db.select().from(issueComments)).toHaveLength(0);
     expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
   });
+  it("joins Python HTTP consumer through real bridge SDK RPC and native PostgreSQL recovery", async () => {
+    const root=process.env.HPT_AGENTS_ROOT;
+    if (!root) throw new Error("HPT_AGENTS_ROOT is required for the combined Python/bridge control");
+    const {createServer}=await import("node:http");
+    const {spawn}=await import("node:child_process");
+    const {mkdtemp,rm}=await import("node:fs/promises");
+    const {join}=await import("node:path");
+    const {pathToFileURL}=await import("node:url");
+    const f=await fixture(), marin="1b9aba8c-8dd8-4320-8242-634780750346";
+    const sourceRun=randomUUID(), nextRun=randomUUID();
+    await db.insert(agents).values({id:marin,companyId:f.companyId,name:"Marin",role:"ceo",status:"idle",adapterType:"process",adapterConfig:{command:"true"}});
+    await db.update(issues).set({assigneeAgentId:marin,originKind:"routine_execution",originId:"10805e12-1a7f-42ae-bc0e-7e2b137c345c"}).where(eq(issues.id,f.source));
+    await db.update(issues).set({identifier:"MER-715"}).where(eq(issues.id,f.issueId));
+    for(const id of [sourceRun,nextRun]) await db.insert(heartbeatRuns).values({id,companyId:f.companyId,agentId:marin,status:"running",invocationSource:"assignment",contextSnapshot:{issueId:f.source}});
+    const handlers=createHostClientHandlers({pluginId:f.pluginId,capabilities:["issue.comments.create","issues.wakeup","agents.read","issues.read"],services:f.svc});
+    const input=new PassThrough(), output=new PassThrough();
+    let ctx:any, buffer="", initialized!:(x:unknown)=>void;
+    const ready=new Promise(resolve=>{initialized=resolve;});
+    const host=startWorkerRpcHost({plugin:definePlugin({async setup(c){ctx=c;}}),stdin:input,stdout:output,rpcTimeoutMs:8000});
+    const reply=(x:unknown)=>input.write(JSON.stringify(x)+"\n");
+    output.on("data",chunk=>{buffer+=chunk;while(buffer.includes("\n")){
+      const end=buffer.indexOf("\n"),row=JSON.parse(buffer.slice(0,end));buffer=buffer.slice(end+1);
+      if(row.id==="init"){initialized(row);continue;}
+      if(!row.method)continue;
+      Promise.resolve().then(()=>(handlers as any)[row.method](row.params,{invocationScope:{companyId:f.companyId}})).then(
+        result=>reply({jsonrpc:"2.0",id:row.id,result}),error=>reply({jsonrpc:"2.0",id:row.id,error:{code:-32000,message:String(error.message)}}));
+    }});
+    reply({jsonrpc:"2.0",id:"init",method:"initialize",params:{manifest:{id:"mercury.agent-bridge",version:"0.11.0",apiVersion:1,capabilities:[]},config:{}}});
+    expect(await ready).not.toHaveProperty("error");
+    const bridge=await import(pathToFileURL(join(root,"paperclip/plugins/mercury-agent-bridge/dist/worker.js")).href);
+    bridge._test.setCtx(ctx);bridge._test.hits.clear();
+    let writes=0;
+    // Authentication and generic GET routing are fixture boundaries. The evidence
+    // handler, RPC serializer, capability gate, DB service and wake admission are real.
+    const server=createServer(async(req,res)=>{try{
+      if(req.headers.authorization!=="Bearer fixture-marin"){res.writeHead(403);res.end("{}");return;}
+      const runId=String(req.headers["x-paperclip-run-id"]||"");
+      if(![sourceRun,nextRun].includes(runId))throw Error("fixture own-run authentication denied");
+      let result:any;
+      const path=req.url!;
+      if(req.method==="GET" && path==="/api/agents/me") result={id:marin,companyId:f.companyId,role:"ceo"};
+      else if(req.method==="GET" && path.startsWith("/api/heartbeat-runs/")) {
+        [result]=await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,path.split("/").at(-1)!));
+      } else if(req.method==="GET" && path.startsWith("/api/issues/")) {
+        [result]=await db.select().from(issues).where(eq(issues.id,path.split("/").at(-1)!));
+      } else {
+        const expected=`/api/plugins/mercury.agent-bridge/api/issues/${f.issueId}/evidence`;
+        if(req.method!=="POST" || ![expected,expected+"/read"].includes(path))throw Error("unallowlisted fixture route");
+        let body="";for await(const chunk of req){body+=chunk;if(body.length>24000)throw Error("fixture request cap");}
+        if(path===expected)writes++;
+        const response=await bridge.handle({routeKey:path.endsWith("/read")?"evidence-read":"evidence",companyId:f.companyId,
+          params:{issueId:f.issueId},query:{},body:JSON.parse(body),actor:{actorType:"agent",agentId:marin,runId}});
+        res.writeHead(response.status);res.end(JSON.stringify(response.body));return;
+      }
+      res.writeHead(200);res.end(JSON.stringify(result));
+    }catch(error){res.writeHead(500);res.end(JSON.stringify({error:String((error as Error).message)}));}});
+    await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+    const directory=await mkdtemp(join(process.env.TMPDIR!,"hpt-combined-"));
+    const call=async(action:string,run=sourceRun)=>{
+      const env={...process.env,PYTHONDONTWRITEBYTECODE:"1",PAPERCLIP_API_URL:`http://127.0.0.1:${(server.address() as any).port}/api`,
+        PAPERCLIP_API_KEY:"fixture-marin",PAPERCLIP_RUN_ID:run,PAPERCLIP_AGENT_ID:marin,PAPERCLIP_COMPANY_ID:f.companyId};
+      const p=spawn("/usr/bin/python3",[join(root,"hermes/tests/hpt_combined_client.py"),action,
+        JSON.stringify({companyId:f.companyId,issueId:f.issueId,owner:f.owner}),directory],{env});
+      let out="",err="";p.stdout.on("data",x=>out+=x);p.stderr.on("data",x=>err+=x);
+      const code=await new Promise<number|null>(resolve=>p.on("close",resolve));
+      expect(code,err).toBe(0);return JSON.parse(out);
+    };
+    try{
+      const staged=await call("stage");fault.beforeWake=true;
+      const failed=await call("consume");expect(failed.verified).toHaveLength(0);expect(failed.gaps.length).toBeGreaterThan(0);
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId,f.issueId))).toHaveLength(1);
+      fault.beforeWake=false;
+      const recovered=await call("consume",nextRun);expect(recovered.verified).toHaveLength(0);
+      const [wake]=await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId,f.owner));
+      expect(wake.payload?.evidenceDeliveryId).toBe(staged.delivery_id);
+      await db.update(heartbeatRuns).set({status:"succeeded",finishedAt:new Date()}).where(and(eq(heartbeatRuns.agentId,f.owner),eq(heartbeatRuns.status,"running")));
+      let actual:any;
+      for(let n=0;n<100;n++){
+        await heartbeatService(db).resumeQueuedRuns();
+        [actual]=await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,wake.runId!));
+        if(actual?.startedAt&&actual?.contextSnapshot?.paperclipWake)break;
+        await new Promise(resolve=>setTimeout(resolve,50));
+      }
+      expect(actual?.startedAt).toBeTruthy();
+      const verified=await call("consume",nextRun);expect(verified.verified).toEqual([staged.delivery_id]);
+      const status=await call("status",nextRun);expect(status.owner_run_verified).toBe(true);expect(status.behavior_improved).toBe("unproved");
+      expect(writes).toBe(2); // initial saved comment + same-comment continuation, final read only.
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId,f.issueId))).toHaveLength(1);
+      const actualWakes=await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId,f.owner));
+      console.log('HPT_COMBINED_WAKE_IDENTITIES',JSON.stringify(actualWakes.map(w=>({id:w.id,reason:w.reason,status:w.status,payload:w.payload,requestedByActorId:w.requestedByActorId}))));
+      const evidenceWakes=actualWakes.filter(w=>w.payload?.evidenceDeliveryId===staged.delivery_id);
+      expect(evidenceWakes).toHaveLength(1);
+      // The deliberately no-op `true` adapter can itself trigger native
+      // disposition repair after exit. It is not another evidence delivery.
+      expect(actualWakes.filter(w=>w.id!==evidenceWakes[0].id).every(w=>w.reason==="issue_disposition_repair")).toBe(true);
+      expect(await db.select().from(activityLog).where(eq(activityLog.action,"issue.cross_issue_influence_observed"))).toHaveLength(3);
+    }finally{
+      fault.beforeWake=false;await new Promise<void>(resolve=>server.close(()=>resolve()));
+      host.stop();input.destroy();output.destroy();await rm(directory,{recursive:true,force:true});
+    }
+  },60_000);
   it("permits the owned direct path without manufacturing a board run", async () => {
     const f = await fixture();
     const receipt = await f.svc.issues.evidenceDelivery({...f.params, actorRunId: undefined});
