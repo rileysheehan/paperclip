@@ -1763,6 +1763,108 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
       }
     },
   );
+  it("records no-provider evidence when an obsolete disposition repair is suppressed before dispatch", async () => {
+    const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+    const sourceId = randomUUID();
+    const reviewerId = randomUUID(), interactionId = randomUUID();
+    await db.insert(agents).values({ id: reviewerId, companyId, name: "Source reviewer", role: "manager",
+      status: "idle", adapterType: "codex_local", adapterConfig: {},
+      runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } }, permissions: {} });
+    await db.insert(heartbeatRuns).values({
+      id: sourceId, companyId, agentId, status: "succeeded", runtimeMode: "legacy",
+      contextSnapshot: { issueId }, createdAt: new Date("2020-01-01T00:00:00Z"),
+      finishedAt: new Date("2020-01-01T00:00:01Z"),
+    });
+    await db.update(heartbeatRuns).set({ invocationSource: "automation", contextSnapshot: {
+      issueId, taskId: issueId, wakeReason: "issue_disposition_repair",
+      retryReason: "issue_disposition_repair", retryOfRunId: sourceId,
+      dispositionRepairSourceRunId: sourceId,
+      legacyDispositionEpisode: { id: sourceId, attempt: 1, maxAttempts: 2 },
+    } }).where(eq(heartbeatRuns.id, runId));
+    let dispatchChecks = 0;
+    const reviewerEntries: string[] = [];
+    mockAdapterExecute.mockImplementation(async (input?: unknown) => {
+      const ctx = input as { runId: string; agent: { id: string }; context: { interactionId?: string } };
+      expect(ctx.agent.id).toBe(reviewerId);
+      expect(ctx.context.interactionId).toBe(interactionId);
+      reviewerEntries.push(ctx.runId);
+      return { exitCode: 0, signal: null, timedOut: false, errorMessage: null,
+        summary: "Source review reached the adapter; live verdict is outside this offline proof.", provider: "test", model: "test-model" };
+    });
+    const heartbeat = heartbeatService(db, {
+      beforeChatControlRecoveryCheck: async (input) => {
+        if (input.runId === runId && input.stage === "dispatch") {
+          dispatchChecks++;
+          // The valid source review arrived while this older repair prepared.
+          await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, issueId));
+          await db.insert(issueThreadInteractions).values({ id: interactionId, companyId, issueId,
+            kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee",
+            createdByAgentId: agentId, sourceRunId: sourceId, addresseeAgentId: reviewerId,
+            payload: { version: 1, prompt: "Review this exact source without executing its candidate.", acceptLabel: "Reviewed", rejectLabel: "Changes" } });
+          // The interaction-create route's exact reviewer wake shape.
+          expect(await heartbeat.wakeup(reviewerId, { source: "automation", triggerDetail: "system",
+            reason: "interaction_pending", payload: { issueId, interactionId, interactionKind: "request_confirmation",
+              sourceCommentId: null, sourceRunId: sourceId, mutation: "interaction" },
+            idempotencyKey: `interaction-pending:${interactionId}`, requestedByActorType: "agent", requestedByActorId: agentId,
+            contextSnapshot: { issueId, taskId: issueId, interactionId, interactionKind: "request_confirmation",
+              sourceCommentId: null, sourceRunId: sourceId, wakeReason: "interaction_pending", source: "issue.interaction.created" },
+          })).toBeNull();
+        }
+      },
+    });
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(dispatchChecks).toBe(1);
+    const run = await heartbeat.getRun(runId);
+    expect(run).toMatchObject({ status: "cancelled", errorCode: "legacy_disposition_repair_suppressed",
+      processPid: null, processGroupId: null, processStartedAt: null,
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    });
+    expect(reviewerEntries).toHaveLength(1);
+    expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    const reviewer = await heartbeat.getRun(reviewerEntries[0]);
+    expect(reviewer).toMatchObject({ agentId: reviewerId, status: "succeeded", contextSnapshot: { interactionId } });
+    expect(reviewer?.startedAt).toBeInstanceOf(Date);
+    expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId)))
+      .toEqual([expect.objectContaining({ status: "pending", addresseeAgentId: reviewerId })]);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toHaveLength(0);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(issue).toMatchObject({ status: "in_review", assigneeAgentId: agentId, executionRunId: null });
+    const leases = await db.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, runId));
+    expect(leases.length).toBeGreaterThan(0);
+    expect(leases.every(lease => lease.status === "expired" && lease.releasedAt !== null)).toBe(true);
+  });
+
+  it("preserves historical suppression holds until board reconciliation", async () => {
+    const { companyId, agentId, runId, issueId } = await seedQueuedIssueRunFixture();
+    const holdId = randomUUID();
+    const resultJson = { cancellation: { expected: false, source: "unknown" } };
+    await db.update(heartbeatRuns).set({ status: "cancelled", runtimeMode: "legacy",
+      errorCode: "legacy_disposition_repair_suppressed", resultJson, finishedAt: new Date(),
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ status: "in_review", executionRunId: null, checkoutRunId: null })
+      .where(eq(issues.id, issueId));
+    const evidence = { runId, originalFailureCode: "legacy_disposition_repair_suppressed",
+      automaticRecovery: { policy: "preserve_without_replay_v1", runId, replay: "blocked", actionOutcome: "unknown" } };
+    await db.insert(issueRecoveryActions).values({ id: holdId, companyId, sourceIssueId: issueId,
+      kind: "active_run_watchdog", cause: "legacy_execution_requires_reconciliation", fingerprint: `legacy-execution:${runId}`,
+      status: "resolved", outcome: "blocked", ownerType: "board", evidence,
+      nextAction: "Reconcile the exact stopped run.", resolvedAt: new Date(),
+    });
+    const heartbeat = heartbeatService(db);
+    expect(await heartbeat.wakeup(agentId, { source: "assignment", reason: "issue_assigned",
+      payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_assigned" },
+    })).toBeNull();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    expect(mockAdapterExecute).not.toHaveBeenCalled();
+    expect(await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "execution_reconciliation_required"),
+    ))).toEqual([expect.objectContaining({ status: "skipped" })]);
+    expect((await heartbeat.getRun(runId))?.resultJson).toEqual(resultJson);
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
+      .toEqual([expect.objectContaining({ id: holdId, status: "resolved", outcome: "blocked", evidence })]);
+  });
 
   it.each(["timeout", "upstream", "cleanup_pending", "cleanup_pending_edited", "cleanup_pending_exhausted", "edited", "exhausted", "new_message", "no_claim", "reassigned", "superseded", "stopped"])(
     "settles explicit retry admission through real executor cleanup: %s", async scenario => {
