@@ -1817,6 +1817,74 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     expect(prompt).not.toContain("Do not produce the deliverable");
   });
 
+  async function seedSettledLegacyHold() {
+    const fixture = await seedCompany();
+    const runId = randomUUID();
+    await seedHeartbeatRun({ companyId: fixture.companyId, agentId: fixture.coderId,
+      runId, issueId: fixture.sourceIssueId, status: "cancelled" });
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, fixture.sourceIssueId));
+    const [action] = await db.insert(issueRecoveryActions).values({
+      companyId: fixture.companyId, sourceIssueId: fixture.sourceIssueId,
+      kind: "active_run_watchdog", status: "resolved", outcome: "blocked", ownerType: "board",
+      returnOwnerAgentId: fixture.coderId, cause: "legacy_execution_requires_reconciliation", fingerprint: runId,
+      nextAction: "Inspect the stopped run and record observed effects.",
+      evidence: { runId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" } },
+    }).returning();
+    return { ...fixture, runId, action: action! };
+  }
+
+  it("reads exact settled legacy evidence for the board without changing the hold", async () => {
+    const f = await seedSettledLegacyHold();
+    const before = await db.select().from(issueRecoveryActions);
+    const response = await request(createApp()).get(
+      `/api/issues/${f.sourceIssueId}/recovery-actions/${f.action.id}/reconciliation-context`).expect(200);
+    expect(response.body).toMatchObject({ actionId: f.action.id, runId: f.runId,
+      issueId: f.sourceIssueId, ownerAgentId: f.coderId, run: { status: "cancelled", processPid: null },
+      leases: [], events: [], workspaceRepairRequired: false });
+    expect(await db.select().from(issueRecoveryActions)).toEqual(before);
+    expect((await db.select().from(issues).where(eq(issues.id, f.sourceIssueId)))[0]!.status).toBe("blocked");
+  });
+
+  it.each(["owner", "live_process", "unreleased_lease", "run_source", "stale_action", "missing_evidence", "agent"])(
+    "keeps settled legacy recovery protected: %s", async mode => {
+      const f = await seedSettledLegacyHold();
+      if (mode === "owner") await db.update(issues).set({ assigneeAgentId: f.managerId }).where(eq(issues.id, f.sourceIssueId));
+      if (mode === "live_process") await db.update(heartbeatRuns).set({ processPid: process.pid }).where(eq(heartbeatRuns.id, f.runId));
+      if (mode === "unreleased_lease") await db.insert(environmentLeases).values({ companyId: f.companyId, heartbeatRunId: f.runId, status: "active" });
+      if (mode === "run_source") await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: randomUUID() } }).where(eq(heartbeatRuns.id, f.runId));
+      const actionId = mode === "stale_action" ? randomUUID() : f.action.id;
+      const app = createApp(mode === "agent" ? { type: "agent", agentId: f.coderId, companyId: f.companyId, runId: f.runId } : undefined);
+      const before = await db.select().from(issueRecoveryActions);
+      if (mode !== "missing_evidence") await request(app).get(
+        `/api/issues/${f.sourceIssueId}/recovery-actions/${actionId}/reconciliation-context`).expect(mode === "agent" ? 403 : 409);
+      const res = await request(app).post(`/api/issues/${f.sourceIssueId}/recovery-actions/resolve`).send({
+        actionId, outcome: "restored", sourceIssueStatus: "todo",
+        ...(mode === "missing_evidence" ? {} : { executionReconciliation: { runId: f.runId, providerStopped: true,
+          actionOutcome: "not_performed", outcomeEvidence: "Fixture evidence only: provider never entered and no external effects occurred. Remaining review stays gated." } }),
+      });
+      if (mode === "missing_evidence") expect(res.status).toBe(200); // Native idempotent settled result, never permission.
+      else expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(await db.select().from(issueRecoveryActions)).toEqual(before);
+      expect((await db.select().from(issues).where(eq(issues.id, f.sourceIssueId)))[0]!.status).toBe("blocked");
+    });
+
+  it("accepts board evidence for the cancelled legacy run through the unchanged resolver", async () => {
+    const f = await seedSettledLegacyHold();
+    const body = { actionId: f.action.id, outcome: "restored", sourceIssueStatus: "todo",
+      executionReconciliation: { runId: f.runId, providerStopped: true, actionOutcome: "not_performed",
+        outcomeEvidence: "Fixture only: obsolete repair was suppressed before provider entry. Remaining source review and credential gates are unchanged." } };
+    const app = createApp({ type: "board", source: "local_implicit", userId: "fixture-board-operator" });
+    const response = await request(app).post(`/api/issues/${f.sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    expect(response.body.issue).toMatchObject({ status: "todo", assigneeAgentId: f.coderId });
+    expect(response.body.recoveryAction).toMatchObject({ id: f.action.id, status: "resolved",
+      evidence: { executionReconciliation: { runId: f.runId, actorId: "fixture-board-operator" } } });
+    const [recorded] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id));
+    expect(recorded!.evidence.executionReconciliation).toMatchObject({ runId: f.runId, actorId: "fixture-board-operator" });
+    expect(recorded!.evidence).not.toHaveProperty("automaticRecovery");
+    await request(app).post(`/api/issues/${f.sourceIssueId}/recovery-actions/resolve`).send(body).expect(200);
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.action.id)))[0]).toEqual(recorded);
+  });
+
   it("accepts new verified evidence after an automatic no-replay disposition without reopening on duplicate requests", async () => {
     const { companyId, coderId, sourceIssueId } = await seedCompany();
     const runId = randomUUID();
