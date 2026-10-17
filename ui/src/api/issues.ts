@@ -288,6 +288,20 @@ function issueListSearchParams(filters?: IssueListFilters) {
   return params;
 }
 
+export interface SettledLegacyReconciliationContext {
+  issueId: string;
+  actionId: string;
+  runId: string;
+  ownerAgentId: string;
+  actionUpdatedAt: string;
+  issueUpdatedAt: string;
+  run: { status: string; errorCode?: string | null; processPid: number | null; processGroupId: number | null;
+    startedAt: string | null; finishedAt: string | null };
+  leases: Array<{ id: string; status: string; releasedAt: string | null }>;
+  events: Array<{ type: string; at: string }>;
+  workspaceRepairRequired: boolean;
+}
+
 export const issuesApi = {
   inboxMine: (companyId: string, options?: RequestOptions) => {
     const path = `/companies/${companyId}/inbox/mine`;
@@ -466,6 +480,8 @@ export const issuesApi = {
     return api.get<{ active: IssueRecoveryAction | null; actions: IssueRecoveryAction[];
       sourceInspection?: WorkspaceSourceInspection }>(`/issues/${id}/recovery-actions${query ? `?${query}` : ""}`);
   },
+  reconciliationContext: (id: string, actionId: string) =>
+    api.get<SettledLegacyReconciliationContext>(`/issues/${id}/recovery-actions/${actionId}/reconciliation-context`),
   resolveRecoveryAction: (
     id: string,
     data: {
