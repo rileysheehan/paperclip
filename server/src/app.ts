@@ -1068,8 +1068,9 @@ export async function createApp(
 
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
   if (opts.uiMode === "static") {
-    // Try published location first (server/ui-dist/), then monorepo dev location (../../ui/dist)
+    // Carried UI + API ship atomically under the same dist manifest; published and dev remain fallbacks.
     const candidates = [
+      path.resolve(__dirname, "ui-dist"),
       path.resolve(__dirname, "../ui-dist"),
       path.resolve(__dirname, "../../ui/dist"),
     ];
