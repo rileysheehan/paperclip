@@ -1987,6 +1987,14 @@ export interface WorkerToHostMethods {
     },
     result: PluginIssueOrchestrationSummary,
   ];
+  "issues.evidenceDelivery": [
+    params: {
+      companyId: string; issueId: string; authorAgentId: string; actorRunId?: string;
+      deliveryId: string; evidenceDigest: string; expectedOwnerId: string; body: string;
+      mode: "read" | "deliver"; remainingWrites?: number;
+    },
+    result: {schema: string; authoritative: boolean; comment: IssueComment | null; wake: unknown; run?: unknown},
+  ];
   "issues.listComments": [
     params: { issueId: string; companyId: string },
     result: IssueComment[],

@@ -1559,6 +1559,9 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
       },
     },
     issues: {
+      async evidenceDelivery(_params) {
+        throw new Error("evidenceDelivery requires the native PostgreSQL handler; the fake SDK host supplies no delivery proof");
+      },
       async list(input) {
         requireCapability(manifest, capabilitySet, "issues.read");
         const companyId = requireCompanyId(input?.companyId);

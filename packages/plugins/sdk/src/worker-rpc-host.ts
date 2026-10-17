@@ -906,6 +906,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
           });
         },
 
+        async evidenceDelivery(params) {
+          return callHost("issues.evidenceDelivery", params);
+        },
         async listComments(issueId: string, companyId: string) {
           return callHost("issues.listComments", { issueId, companyId });
         },

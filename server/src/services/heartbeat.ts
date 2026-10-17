@@ -90,6 +90,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
+import { assertDurableEvidenceWakeupRequest, type DurableEvidenceWakeupRequest } from "./durable-evidence-wakeup.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   and,
@@ -3810,6 +3811,7 @@ interface WakeupOptions {
   /** Exact failed run selected by an authenticated board Retry request. */
   failedRunId?: string | null;
   durableChatRequest?: DurableChatWakeupRequest;
+  durableEvidenceRequest?: DurableEvidenceWakeupRequest;
   source?: "timer" | "assignment" | "on_demand" | "automation";
   triggerDetail?: "manual" | "ping" | "callback" | "system";
   reason?: string | null;
@@ -27315,9 +27317,11 @@ export function heartbeatService(
       }
     }
 
-    const durableRequest = opts.durableChatRequest;
+    if (opts.durableChatRequest && opts.durableEvidenceRequest) throw new Error("ambiguous_durable_wakeup_authority");
+    const durableRequest = opts.durableChatRequest ?? opts.durableEvidenceRequest;
     if (durableRequest) {
-      assertDurableChatWakeupRequest(durableRequest, {
+      const assertRequest = opts.durableEvidenceRequest ? assertDurableEvidenceWakeupRequest : assertDurableChatWakeupRequest;
+      assertRequest(durableRequest, {
         agentId,
         companyId: agent.companyId,
         issueId,
@@ -27386,6 +27390,10 @@ export function heartbeatService(
       patch: Partial<typeof agentWakeupRequests.$inferInsert> = {},
       waitCondition?: Record<string, unknown>,
     ) => {
+      // Evidence recovery never manufactures a skipped/wait receipt outside
+      // its issue-locked authorization + native budget transaction. Preserve
+      // the saved comment; an explicit later reconciliation may admit it.
+      if (opts.durableEvidenceRequest) throw new Error(`evidence_wake_deferred:${skipReason}`);
       if (executionWaitRequestId) {
         await db.update(agentWakeupRequests).set({
           payload: sql`jsonb_set(coalesce(${agentWakeupRequests.payload}, '{}'::jsonb), '{executionWait}',
@@ -27877,6 +27885,7 @@ export function heartbeatService(
                     )
                   : { kind: "clear" as const };
             if (proof.kind !== "clear") {
+              if (opts.durableEvidenceRequest) throw new Error(`evidence_wake_deferred:${proof.kind}`);
               await tx
                 .insert(agentWakeupRequests)
                 .values({

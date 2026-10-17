@@ -1519,6 +1519,12 @@ export interface PluginIssuesClient {
       idempotencyKeyPrefix?: string | null;
     } & PluginIssueMutationActor,
   ): Promise<PluginIssueWakeupBatchResult[]>;
+  /** Digest-bound same-comment recovery; Mercury bridge only; does not grant authority. */
+  evidenceDelivery(params: {
+    companyId: string; issueId: string; authorAgentId: string; actorRunId?: string;
+    deliveryId: string; evidenceDigest: string; expectedOwnerId: string; body: string;
+    mode: "read" | "deliver"; remainingWrites?: number;
+  }): Promise<{schema: string; authoritative: boolean; comment: IssueComment | null; wake: unknown; run?: unknown}>;
   listComments(issueId: string, companyId: string): Promise<IssueComment[]>;
   /**
    * Post a comment on an issue.

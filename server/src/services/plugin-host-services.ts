@@ -49,6 +49,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import path from "node:path";
 import { pluginRegistryService } from "./plugin-registry.js";
 import { pluginStateStore } from "./plugin-state-store.js";
+import { pluginEvidenceDelivery } from "./plugin-evidence-delivery.js";
 import { pluginDatabaseService } from "./plugin-database.js";
 import { pluginManagedAgentService } from "./plugin-managed-agents.js";
 import { pluginManagedRoutineService } from "./plugin-managed-routines.js";
@@ -2555,6 +2556,13 @@ export function buildHostServices(
           openBudgetIncidents,
           invocationBlocks,
         };
+      },
+      async evidenceDelivery(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        if (pluginKey !== "mercury.agent-bridge") throw new Error("evidence_plugin_denied");
+        const receipt = await pluginEvidenceDelivery(db, pluginId, heartbeat)(params);
+        return {...receipt, comment: receipt.comment ? receipt.comment as IssueComment : null};
       },
       async listComments(params) {
         const companyId = ensureCompanyId(params.companyId);
