@@ -2,6 +2,31 @@ import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { expect, it } from "vitest";
 import { legacyExecutionNeedsReconciliation } from "./legacy-execution-recovery.js";
 
+it.each([
+  null,
+  {},
+  { cancellation: { expected: false, source: "unknown" } },
+  { executionRecovery: { kind: "bootstrap" } },
+  { executionRecovery: { kind: "bootstrap", providerWorkStarted: true } },
+  { executionRecovery: { kind: "bootstrap", providerWorkStarted: null } },
+  { executionRecovery: { kind: "bootstrap", providerWorkStarted: "false" } },
+])("does not treat a suppression error label as no-provider proof: %j", (resultJson) => {
+  expect(legacyExecutionNeedsReconciliation({ runtimeMode: "legacy", status: "cancelled",
+    errorCode: "legacy_disposition_repair_suppressed", resultJson })).toBe(true);
+});
+
+it("preserves unknown failures and exhausted-failure accounting outside the suppression writer", () => {
+  for (const status of ["failed", "interrupted", "timed_out", "cancelled"]) {
+    expect(legacyExecutionNeedsReconciliation({ runtimeMode: "legacy", status,
+      errorCode: "provider_outcome_unknown", resultJson: {} })).toBe(true);
+  }
+  expect(legacyExecutionNeedsReconciliation({ runtimeMode: "legacy", status: "cancelled",
+    errorCode: "legacy_disposition_repair_suppressed", scheduledRetryAttempt: 2,
+    scheduledRetryReason: "transient_failure", resultJson: {
+      executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+    } })).toBe(true);
+});
+
 const stopped = {
   runtimeMode: "legacy", status: "cancelled", errorCode: "cancelled",
   resultJson: {
