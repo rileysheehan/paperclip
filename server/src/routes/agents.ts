@@ -1,3 +1,4 @@
+import { hptConfigurationEquality } from "../services/hpt-configuration-verifier.js";
 import { aiConnectionRouterService, poolMemberRuntimeConfig } from "../services/ai-connection-router.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { completeConnectionIntentSchema } from "@paperclipai/shared";
@@ -4272,6 +4273,14 @@ export function agentRoutes(
     res.setHeader("Content-Type", "image/png");
     res.setHeader("Cache-Control", "no-cache");
     res.send(png);
+  });
+
+  // New private preparation capability; never exposes stored values. The existing
+  // read authorization remains in front of the narrower fixed HPT comparison.
+  router.post("/companies/:companyId/hpt-configuration-equality", async (req, res) => {
+    await assertCanReadConfigurations(req, req.params.companyId as string);
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await hptConfigurationEquality(db, req));
   });
 
   router.get("/companies/:companyId/agent-configurations", async (req, res) => {
