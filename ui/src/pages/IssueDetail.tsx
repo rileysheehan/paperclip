@@ -35,6 +35,7 @@ import { agentChatDraft } from "@/lib/agent-chat-draft";
 import { captureAgentChatMessageSent } from "@/lib/analytics/onboarding-analytics";
 import { trackRecentProject } from "@/lib/recent-projects";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
+import { SettledLegacyReconciliation } from "../components/SettledLegacyReconciliation";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
@@ -8458,6 +8459,18 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               canRetry={canResolveBoardRecoveryAction && !(issue.executionBlocker?.workspaceRepairRequired
                 && isRetainedWorkspaceExportCause(issue.executionBlocker.cause) && retainedRecoveryOwnsRetry)} onRetry={taskRetry.retry}
               optimistic={taskRetry.optimistic} takingLonger={taskRetry.takingLonger} error={taskRetry.error} />
+          )}
+          {/* Mercury (MER-1063, ported onto 2026.1106.0 by MER-2016): upstream's notice now renders only the
+              interruption presentation, so the board evidence form for a settled legacy hold sits beside it. */}
+          {resolvedDetailTab === "chat" && currentUserId && issue.executionBlocker?.recoveryActionId &&
+            issue.executionBlocker.runId && issue.executionBlocker.cause === "legacy_execution_requires_reconciliation" &&
+            issue.executionBlocker.runStatus === "cancelled" && !issue.executionBlocker.canContinue &&
+            !issue.executionBlocker.canRetry && (
+            <div className={shellSectionClass}>
+              <SettledLegacyReconciliation
+                key={`${issue.id}:${issue.executionBlocker.recoveryActionId}:${issue.executionBlocker.runId}:${currentUserId}`}
+                issueId={issue.id} blocker={issue.executionBlocker} onResolved={invalidateIssueDetail} />
+            </div>
           )}
 
           {issue.status === "in_review" && issue.externalConversationState === "waiting" && (
