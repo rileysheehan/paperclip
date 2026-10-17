@@ -170,6 +170,20 @@ function issueListSearchParams(filters?: IssueListFilters) {
   return params;
 }
 
+export interface SettledLegacyReconciliationContext {
+  issueId: string;
+  actionId: string;
+  runId: string;
+  ownerAgentId: string;
+  actionUpdatedAt: string;
+  issueUpdatedAt: string;
+  run: { status: string; errorCode?: string | null; processPid: number | null; processGroupId: number | null;
+    startedAt: string | null; finishedAt: string | null };
+  leases: Array<{ id: string; status: string; releasedAt: string | null }>;
+  events: Array<{ type: string; at: string }>;
+  workspaceRepairRequired: boolean;
+}
+
 export const issuesApi = {
   summaries: async (companyId: string, issueIds: readonly string[], options?: RequestOptions): Promise<IssueSummary[]> => {
     if (issueIds.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
@@ -309,6 +323,8 @@ export const issuesApi = {
     api.post<{ runId: string; actionId: string; status: "queued"; replayed: boolean }>(`/issues/${id}/recovery-actions/reconstruct-workspace`, data),
   recoveryActions: (id: string) =>
     api.get<{ active: IssueRecoveryAction | null; actions: IssueRecoveryAction[] }>(`/issues/${id}/recovery-actions`),
+  reconciliationContext: (id: string, actionId: string) =>
+    api.get<SettledLegacyReconciliationContext>(`/issues/${id}/recovery-actions/${actionId}/reconciliation-context`),
   resolveRecoveryAction: (
     id: string,
     data: {
