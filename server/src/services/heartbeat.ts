@@ -2919,6 +2919,13 @@ export function heartbeatService(
           const cancelled = await setRunStatusIfRunning(run.id, "cancelled", {
             finishedAt: new Date(), errorCode: "legacy_disposition_repair_suppressed",
             error: `Disposition repair suppressed: ${repairBlock}`,
+            // This gate runs before either provider handoff. Admission already
+            // marked the run running, so the queued-cancellation bootstrap
+            // exemption cannot supply this positive no-provider evidence.
+            resultJson: {
+              ...run.resultJson,
+              executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+            },
           });
           if (cancelled.updated) {
             await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: new Date(), error: repairBlock });
