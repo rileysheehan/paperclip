@@ -281,9 +281,26 @@ function cleanResponse(raw: string): string {
 // Output parsing
 // ---------------------------------------------------------------------------
 
+/**
+ * Hermes's exit line. Every single-query run (`chat -q`, quiet or not) ends by writing
+ * "\nsession_id: <id>" to stderr; the LAST such whole line is the session this run used. It wins
+ * over any stdout or legacy match, because those can pick up prose from the agent's own response
+ * (e.g. "the session id matches"), or another session's id the response merely quotes.
+ */
+const SESSION_EXIT_LINE_REGEX = /^session_id:[ \t]*(\S+)[ \t\r]*$/gm;
+
+function lastSessionExitLine(stderr: string): string | null {
+  let sessionId: string | null = null;
+  for (const match of stderr.matchAll(SESSION_EXIT_LINE_REGEX)) {
+    sessionId = match[1] ?? sessionId;
+  }
+  return sessionId;
+}
+
 function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   const combined = stdout + "\n" + stderr;
   const result: ParsedOutput = {};
+  const exitLineSessionId = lastSessionExitLine(stderr);
 
   // In quiet mode, Hermes outputs:
   //   <response text>
@@ -309,6 +326,9 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
     if (cleaned.length > 0) {
       result.response = cleaned;
     }
+  }
+  if (exitLineSessionId) {
+    result.sessionId = exitLineSessionId;
   }
 
   // Extract token usage

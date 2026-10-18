@@ -863,8 +863,11 @@ export type RunSessionOutcome =
 
 const HERMES_ADAPTER_TYPE = "hermes_local";
 
+// Hermes session ids: the dated form (`20260601_141558_c861e4`), a UUID, or the canonical
+// gateway-owned local session (`local-` + 64 lowercase hex), which Hermes resolves exactly on
+// `--resume`. A truncated display id (`local-` + 10 hex) still fails, so it never becomes resume state.
 const HERMES_SESSION_ID_REGEX =
-  /^(?:\d{8}_\d{6}_[A-Za-z0-9_-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+  /^(?:\d{8}_\d{6}_[A-Za-z0-9_-]{4,}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|local-[0-9a-f]{64})$/;
 
 export function requiresCanonicalSessionIds(adapterType: string | null | undefined) {
   return adapterType === HERMES_ADAPTER_TYPE;

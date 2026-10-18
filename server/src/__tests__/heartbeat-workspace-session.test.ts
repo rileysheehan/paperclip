@@ -3162,6 +3162,98 @@ describe("resolveNextSessionState", () => {
 
     expect(result.legacySessionId).toBe("from");
   });
+
+  // MER-1140: Hermes's gateway-owned sessions are `local-` + 64 hex, resumed exactly by `--resume`.
+  const HERMES_LOCAL_ID = "local-29f8a539caf8d2e8ddba231e92795da907e7e584348ebbe8a6ac23665a19891f";
+
+  it("saves a canonical Hermes local session id from a succeeded run (MER-1140)", () => {
+    const result = resolveNextSessionState({
+      adapterType: "hermes_local",
+      codec: truncatingHermesSessionCodec,
+      adapterResult: {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        sessionParams: { sessionId: HERMES_LOCAL_ID },
+        sessionDisplayId: HERMES_LOCAL_ID.slice(0, 16),
+      },
+      outcome: "succeeded",
+      previousParams: { sessionId: "20260601_140000_previous" },
+      previousDisplayId: "20260601_140000_previous",
+      previousLegacySessionId: "20260601_140000_previous",
+    });
+
+    expect(result).toEqual({
+      params: { sessionId: HERMES_LOCAL_ID },
+      displayId: HERMES_LOCAL_ID,
+      legacySessionId: HERMES_LOCAL_ID,
+    });
+  });
+
+  it("keeps a previous Hermes local session when a failed run reports prose (MER-1140)", () => {
+    const result = resolveNextSessionState({
+      adapterType: "hermes_local",
+      codec: truncatingHermesSessionCodec,
+      adapterResult: {
+        exitCode: 1,
+        signal: null,
+        timedOut: false,
+        sessionParams: { sessionId: "matches" },
+        sessionDisplayId: "matches",
+      },
+      outcome: "failed",
+      previousParams: { sessionId: HERMES_LOCAL_ID },
+      previousDisplayId: HERMES_LOCAL_ID,
+      previousLegacySessionId: HERMES_LOCAL_ID,
+    });
+
+    expect(result.params).toEqual({ sessionId: HERMES_LOCAL_ID });
+  });
+
+  it.each([
+    ["truncated display id", HERMES_LOCAL_ID.slice(0, 16)],
+    ["short resume prefix", HERMES_LOCAL_ID.slice(0, 22)],
+    ["63 hex", HERMES_LOCAL_ID.slice(0, -1)],
+    ["65 hex", `${HERMES_LOCAL_ID}0`],
+    ["uppercase hex", HERMES_LOCAL_ID.toUpperCase().replace("LOCAL-", "local-")],
+    ["trailing text", `${HERMES_LOCAL_ID} matches`],
+    ["prefix without hex", "local-review-test"],
+  ])("does not save a non-canonical Hermes local id: %s (MER-1140)", (_label, sessionId) => {
+    const result = resolveNextSessionState({
+      adapterType: "hermes_local",
+      codec: truncatingHermesSessionCodec,
+      adapterResult: {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        sessionParams: { sessionId },
+        sessionDisplayId: sessionId,
+      },
+      outcome: "succeeded",
+      previousParams: null,
+      previousDisplayId: null,
+      previousLegacySessionId: null,
+    });
+
+    expect(result.params).toBeNull();
+  });
+
+  it("builds an explicit Hermes resume override from a local session id (MER-1140)", () => {
+    const result = buildExplicitResumeSessionOverride({
+      adapterType: "hermes_local",
+      resumeFromRunId: "run-1",
+      resumeRunSessionIdBefore: null,
+      resumeRunSessionIdAfter: HERMES_LOCAL_ID,
+      resumeRunSessionParams: { sessionId: HERMES_LOCAL_ID },
+      taskSession: null,
+      sessionCodec: truncatingHermesSessionCodec,
+    });
+
+    expect(result).toEqual({
+      sessionDisplayId: HERMES_LOCAL_ID,
+      sessionParams: { sessionId: HERMES_LOCAL_ID },
+    });
+  });
 });
 
 describe("formatRuntimeWorkspaceWarningLog", () => {
