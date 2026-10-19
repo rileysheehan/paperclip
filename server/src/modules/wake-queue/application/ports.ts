@@ -1,3 +1,4 @@
+import type { CompanionCommentReplayFacts } from "../domain/companion-comment-replay.js";
 import type { InteractionReplayFacts } from "../domain/interaction-replay.js";
 import type { ReleaseRecoveryBlockedNoticeKind } from "../domain/policy.js";
 import type {
@@ -250,6 +251,18 @@ export interface WakeQueueTransaction {
     finishingRun: RunSnapshot;
     candidate: DeferredWakeCandidate;
   }): Promise<InteractionReplayFacts>;
+  /**
+   * Rows the companion-comment rule (domain/companion-comment-replay.ts, MER-1176) decides from: the finishing run's
+   * start time, the interaction its context names, and the authorship, times and deletion state of every comment the
+   * deferred comment wake carries on this issue. Read-only; only called for a comment wake behind a succeeded
+   * same-agent run.
+   */
+  getCompanionCommentReplayFacts(input: {
+    companyId: string;
+    issue: IssueSnapshot;
+    finishingRun: RunSnapshot;
+    candidate: DeferredWakeCandidate;
+  }): Promise<CompanionCommentReplayFacts>;
   isAutomaticRecoverySuppressedByPauseHold(input: { companyId: string; issueId: string }): Promise<boolean>;
   /** Deny-only facts from the exact finishing run and its durable chat wake owner. */
   isImmediateRecoverySourceBlocked(input: { companyId: string; runId: string }): Promise<boolean>;
