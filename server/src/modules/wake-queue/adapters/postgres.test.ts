@@ -2,6 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/exter
 import { DELIVERY_QUEUES } from "../../../services/delivery-work-notifications.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { randomBytes, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
@@ -1463,6 +1464,151 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       expect(outcome.kind).toBe("promoted");
       expect(wake.status).not.toBe("cancelled");
     }
+  });
+
+  // MER-1176: the mirror order, on real rows. The ten retained MER-985 pairs (2026-10-15) are replayed from their
+  // stored shapes (payload, run context, card, comment and times; agent ids remapped, bodies not retained).
+  type CompanionPair = {
+    replayRunId: string; commentWakeId: string; commentWakePayload: Record<string, unknown>;
+    requestedByActorType: string; requestedByActorId: string; interactionRunId: string; interactionRunStartedAt: string;
+    interactionRunContext: Record<string, unknown>;
+    interaction: { id: string; kind: string; status: string; result: Record<string, unknown>; resolvedByAgentId: string; resolvedByRunId: string; resolvedAt: string };
+    comment: { id: string; authorAgentId: string; createdByRunId: string; createdAt: string; updatedAt: string };
+  };
+  const companionPairs = (JSON.parse(readFileSync(new URL("./fixtures/mer985-companion-replays.json", import.meta.url), "utf8")) as {
+    pairs: CompanionPair[];
+  }).pairs;
+
+  async function seedCompanionPair(pair: CompanionPair, scenario: string) {
+    const companyId = await seedCompany();
+    const owner = await seedAgent({ companyId, name: "Owner" });
+    const reviewer = await seedAgent({ companyId, name: "Reviewer" });
+    const issueId = String(pair.commentWakePayload.issueId);
+    await seedIssue({ companyId, issueId, assigneeAgentId: owner, status: scenario === "terminal_issue" ? "done" : "in_review" });
+    const reviewRunId = pair.interaction.resolvedByRunId;
+    await db.insert(heartbeatRuns).values({ id: reviewRunId, companyId, agentId: reviewer, invocationSource: "on_demand",
+      status: "succeeded", contextSnapshot: { issueId } });
+    const edited = scenario === "comment_edited";
+    const [comment] = await db.insert(issueComments).values({
+      id: pair.comment.id, companyId, issueId, body: "(review body not retained)", authorAgentId: reviewer, createdByRunId: reviewRunId,
+      createdAt: new Date(scenario === "comment_after_run_start" ? Date.parse(pair.interactionRunStartedAt) + 1_000 : Date.parse(pair.comment.createdAt)),
+      updatedAt: new Date(edited ? Date.parse(pair.interactionRunStartedAt) + 60_000 : Date.parse(pair.comment.updatedAt)),
+      deletedAt: scenario === "comment_deleted" ? new Date() : null,
+    }).returning();
+    const personal = scenario === "person_resolved";
+    await db.insert(issueThreadInteractions).values({
+      id: pair.interaction.id, companyId, issueId, kind: pair.interaction.kind, status: pair.interaction.status,
+      payload: { version: 1, prompt: "Review?" } as InteractionPayload, result: pair.interaction.result as never,
+      resolvedAt: new Date(Date.parse(pair.interaction.resolvedAt)), addresseeAgentId: reviewer,
+      resolvedByAgentId: personal ? null : reviewer, resolvedByRunId: personal ? null : reviewRunId, resolvedByUserId: personal ? "riley" : null,
+    });
+    const context = structuredClone(pair.interactionRunContext);
+    if (scenario === "run_not_interaction_wake") context.source = "issue.comment";
+    await db.insert(heartbeatRuns).values({
+      id: pair.interactionRunId, companyId, agentId: owner, invocationSource: "automation",
+      status: scenario === "run_failed" ? "failed" : "succeeded", startedAt: new Date(Date.parse(pair.interactionRunStartedAt)),
+      contextSnapshot: context,
+    });
+    await db.update(issues).set({ executionRunId: pair.interactionRunId }).where(eq(issues.id, issueId));
+    let payload = structuredClone(pair.commentWakePayload);
+    if (scenario === "fresh_human_comment") {
+      // A person's comment written while the resolution run worked is merged into the same deferred wake.
+      const [fresh] = await db.insert(issueComments).values({ companyId, issueId, body: "One more thing.", authorUserId: "riley" }).returning();
+      const seed = { ...(payload._paperclipWakeContext as Record<string, unknown>) };
+      seed.wakeCommentIds = [pair.comment.id, fresh.id];
+      seed.wakeCommentId = fresh.id;
+      seed.commentId = fresh.id;
+      payload = { ...payload, commentId: fresh.id, _paperclipWakeContext: seed };
+    }
+    await db.insert(agentWakeupRequests).values({
+      id: pair.commentWakeId, companyId, agentId: owner, source: "automation", reason: "issue_execution_deferred",
+      status: "deferred_issue_execution", requestedByActorType: pair.requestedByActorType, requestedByActorId: reviewer, payload,
+    });
+    return { companyId, issueId, comment, owner, reviewer };
+  }
+
+  function releaseWith() {
+    return createReleaseIssueExecution({
+      issueLock: createPostgresWakeQueueAdapter(db, stubDeps),
+      recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} },
+    });
+  }
+
+  it("holds the ten retained MER-985 pairs", () => {
+    expect(companionPairs).toHaveLength(10);
+    expect(new Set(companionPairs.map((pair) => pair.commentWakeId)).size).toBe(10);
+  });
+
+  it.each(companionPairs.map((pair, index) => [index + 1, pair] as const))(
+    "cancels MER-985 pair %i's comment wake behind the resolution run that already received the comment",
+    async (_index, pair) => {
+      const { companyId, issueId } = await seedCompanionPair(pair, "applied");
+      const outcome = (await releaseWith()({ companyId, runId: pair.interactionRunId, now: new Date() })).outcome;
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pair.commentWakeId));
+      expect(outcome.kind).not.toBe("promoted");
+      expect(wake.status).toBe("cancelled");
+      expect(wake.error).toBe(`Companion comment already delivered: comment ${pair.comment.id} from the resolving run of interaction ${pair.interaction.id} was delivered to succeeded run ${pair.interactionRunId}`);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.wakeupRequestId, pair.commentWakeId))).toHaveLength(0);
+      // Nothing else is touched: the card, the comment and the issue keep their state.
+      const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pair.interaction.id));
+      expect(card).toMatchObject({ status: pair.interaction.status });
+      const [comment] = await db.select().from(issueComments).where(eq(issueComments.id, pair.comment.id));
+      expect(comment.deletedAt).toBeNull();
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue.status).toBe("in_review");
+    },
+  );
+
+  it.each([
+    "fresh_human_comment", "comment_edited", "comment_deleted", "comment_after_run_start", "person_resolved",
+    "run_failed", "run_not_interaction_wake", "terminal_issue",
+  ])("keeps the comment wake on real rows when the replay is not proven (%s)", async (scenario) => {
+    const pair = companionPairs[0];
+    const { companyId } = await seedCompanionPair(pair, scenario);
+    const outcome = (await releaseWith()({ companyId, runId: pair.interactionRunId, now: new Date() })).outcome;
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pair.commentWakeId));
+    expect(wake.error ?? "").not.toMatch(/^Companion comment already delivered/);
+    // Each control ends exactly where the rules that existed before this change put it.
+    if (scenario === "comment_deleted") {
+      // The queued-comment rule owns a wake whose only comment was deleted.
+      expect(wake.status).toBe("cancelled");
+      expect(wake.error).toBe("Queued messages were discarded before promotion");
+    } else if (scenario === "terminal_issue") {
+      // The terminal-task rule owns a closed issue.
+      expect(wake.status).toBe("cancelled");
+      expect(wake.error).toBe("Deferred execution wake no longer applies to a terminal task");
+    } else if (scenario === "run_failed") {
+      // A failed run's release goes to recovery; the comment wake stays queued with its history.
+      expect(outcome.kind).toBe("released");
+      expect(wake.status).toBe("deferred_issue_execution");
+    } else {
+      expect(outcome.kind).toBe("promoted");
+      expect(wake.status).not.toBe("cancelled");
+    }
+  });
+
+  it("leaves the resolution wake itself alone: behind the reviewer's run it is promoted and the comment wake waits", async () => {
+    // A changed-head review's card answer still reaches the owner; only the comment wake queued behind that answer's
+    // run is a replay. Here both wakes sit behind the reviewer's own run, card first.
+    const pair = companionPairs[0];
+    const { companyId, issueId, owner, reviewer } = await seedCompanionPair(pair, "applied");
+    await db.update(issues).set({ executionRunId: pair.interaction.resolvedByRunId }).where(eq(issues.id, issueId));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, pair.interactionRunId));
+    const [resolution] = await db.insert(agentWakeupRequests).values({
+      companyId, agentId: owner, source: "automation", reason: "issue_execution_deferred", status: "deferred_issue_execution",
+      requestedByActorType: "agent", requestedByActorId: reviewer, requestedAt: new Date(Date.parse(pair.interaction.resolvedAt)),
+      payload: { issueId, mutation: "interaction", interactionId: pair.interaction.id, interactionKind: pair.interaction.kind,
+        interactionStatus: pair.interaction.status, _paperclipWakeContext: { source: "issue.interaction.reject", issueId,
+          wakeReason: "issue_commented", interactionId: pair.interaction.id, interactionKind: pair.interaction.kind,
+          interactionStatus: pair.interaction.status } },
+    }).returning();
+    const outcome = (await releaseWith()({ companyId, runId: pair.interaction.resolvedByRunId, now: new Date() })).outcome;
+    const [resolutionAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, resolution.id));
+    const [commentAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, pair.commentWakeId));
+    expect(outcome.kind).toBe("promoted");
+    expect(resolutionAfter.status).not.toBe("cancelled");
+    expect(resolutionAfter.status).not.toBe("deferred_issue_execution");
+    expect(commentAfter.status).toBe("deferred_issue_execution");
   });
 
   // The admission half opens no transaction of its own: `heartbeat.ts` still
