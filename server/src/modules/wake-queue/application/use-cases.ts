@@ -1,5 +1,6 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun } from "../domain/context.js";
+import { decideCompanionCommentReplay } from "../domain/companion-comment-replay.js";
 import { decideInteractionReplay } from "../domain/interaction-replay.js";
 import {
   decideQueuedCommentAction,
@@ -271,6 +272,34 @@ async function runReleaseDrain(
           companyId: run.companyId,
           wakeId: candidate.id,
           reason: `Interaction outcome already applied: interaction ${replay.interactionId} was delivered to succeeded run ${replay.appliedByRunId}`,
+          now: input.now,
+        });
+        continue;
+      }
+    }
+
+    // The mirror order (MER-1176): the reviewer resolved the card BEFORE
+    // posting its review comment, so the resolution's wake ran first and its
+    // run already received that comment. The comment's own wake behind it
+    // carries nothing new. Cancel it only when every carried comment is proven
+    // delivered (domain/companion-comment-replay.ts); every other shape keeps
+    // its wake.
+    if (
+      candidate.payload.mutation === "comment" &&
+      run.status === "succeeded" &&
+      run.agentId === candidate.agentId
+    ) {
+      const replay = decideCompanionCommentReplay(await ports.transaction.getCompanionCommentReplayFacts({
+        companyId: run.companyId,
+        issue,
+        finishingRun: run,
+        candidate,
+      }));
+      if (replay.kind === "suppress") {
+        await ports.transaction.cancelDeferredWake({
+          companyId: run.companyId,
+          wakeId: candidate.id,
+          reason: `Companion comment already delivered: comment ${replay.commentIds.join(", ")} from the resolving run of interaction ${replay.interactionId} was delivered to succeeded run ${replay.deliveredToRunId}`,
           now: input.now,
         });
         continue;

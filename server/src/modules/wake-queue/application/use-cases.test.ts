@@ -127,6 +127,10 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
       interaction: null, companionCommentIds: [], carriedComments: [], finishingRunCommentCount: 0, finishingRunGates: [],
       targetRevisions: [],
     })),
+    getCompanionCommentReplayFacts: vi.fn(async (input: Parameters<WakeQueueTransaction["getCompanionCommentReplayFacts"]>[0]) => ({
+      candidate: input.candidate, finishingRun: { ...input.finishingRun, startedAt: null }, issue: input.issue,
+      interaction: null, carriedComments: [],
+    })),
     isAutomaticRecoverySuppressedByPauseHold: vi.fn(async () => false),
     isImmediateRecoverySourceBlocked: vi.fn(async () => false),
     queueReviewParticipantRecoveryRun: vi.fn(async () => runSummary("review-recovery")),
@@ -1522,5 +1526,133 @@ describe("releaseIssueExecution: interaction outcome already applied", () => {
     const { result, transaction } = await drain(resolutionWake(), { ...ownerRun, agentId: "someone-else" });
     expect(transaction.getInteractionReplayFacts).not.toHaveBeenCalled();
     expect(result.outcome.kind).toBe("promoted");
+  });
+});
+
+// MER-1176: the mirror order. The reviewer resolved the card first, so the owner's resolution run already received
+// the review comment, and the comment's own wake is queued behind that run.
+describe("releaseIssueExecution: companion comment already delivered", () => {
+  const OWNER = "finishing-agent";
+  const REVIEWER = "reviewer-agent";
+  const CARD = "card-1";
+  const COMMENT = "review-comment";
+  const RESULT = { outcome: "rejected", reason: "Probe 2 fails at abc.", version: 1 };
+  const resolutionRun: RunSnapshot = {
+    ...RUN,
+    id: "resolution-run",
+    agentId: OWNER,
+    status: "succeeded",
+    contextSnapshot: {
+      issueId: ISSUE.id, source: "issue.interaction.reject", wakeReason: "issue_commented",
+      interactionId: CARD, interactionKind: "request_confirmation", interactionStatus: "rejected",
+      executionContinuation: {
+        interactionOutcomes: [{ id: CARD, kind: "request_confirmation", status: "rejected", result: RESULT }],
+        messages: [{ id: COMMENT, updatedAt: "2026-10-10T20:00:00.000Z", deleted: false }],
+      },
+    },
+  };
+  const commentSeed = { source: "issue.comment", taskId: ISSUE.id, issueId: ISSUE.id, taskKey: ISSUE.id, commentId: COMMENT,
+    wakeReason: "issue_commented", wakeSource: "automation", wakeCommentId: COMMENT, wakeCommentIds: [COMMENT], wakeTriggerDetail: "system" };
+  const commentWake = (overrides: Partial<DeferredWakeCandidate> = {}) => wakeCandidate({
+    id: "comment-wake",
+    agentId: OWNER,
+    requestedByActorType: "agent",
+    requestedByActorId: REVIEWER,
+    queuedCommentIds: [COMMENT],
+    deferredCommentIds: [COMMENT],
+    payload: { issueId: ISSUE.id, mutation: "comment", commentId: COMMENT, _paperclipWakeContext: commentSeed },
+    deferredContextSeed: commentSeed,
+    ...overrides,
+  });
+  const interaction = (overrides: Record<string, unknown> = {}) => ({
+    id: CARD, issueId: ISSUE.id, kind: "request_confirmation", status: "rejected", result: RESULT,
+    resolvedByAgentId: REVIEWER as string | null, resolvedByUserId: null as string | null, resolvedByRunId: "review-run" as string | null,
+    ...overrides,
+  });
+  const reviewComment = { id: COMMENT, authorAgentId: REVIEWER as string | null, authorUserId: null as string | null,
+    createdByRunId: "review-run" as string | null, createdAt: "2026-10-10T20:00:00.000Z", updatedAt: "2026-10-10T20:00:00.000Z", deleted: false };
+  const inReview: IssueSnapshot = { ...ISSUE, status: "in_review", assigneeAgentId: OWNER };
+
+  async function drain(candidate: DeferredWakeCandidate, run: RunSnapshot, rows: {
+    interaction?: ReturnType<typeof interaction> | null; comments?: typeof reviewComment[]; issue?: IssueSnapshot; startedAt?: string | null;
+  } = {}) {
+    const queue = [candidate];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: candidate.queuedCommentIds, containedSelfAuthoredComment: false })),
+      getCompanionCommentReplayFacts: vi.fn(async (input: Parameters<WakeQueueTransaction["getCompanionCommentReplayFacts"]>[0]) => ({
+        candidate: input.candidate,
+        finishingRun: { ...input.finishingRun, startedAt: rows.startedAt === undefined ? "2026-10-10T20:01:00.000Z" : rows.startedAt },
+        issue: input.issue,
+        interaction: rows.interaction === undefined ? interaction() : rows.interaction,
+        carriedComments: rows.comments ?? [reviewComment],
+      })),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, rows.issue ?? inReview, run),
+      recovery: createFakeRecovery(),
+    });
+    const result = await release({ companyId: RUN.companyId, runId: run.id, now: new Date() });
+    return { result, transaction };
+  }
+
+  it("cancels the replay with its evidence instead of starting a run", async () => {
+    const { result, transaction } = await drain(commentWake(), resolutionRun);
+    expect(transaction.cancelDeferredWake).toHaveBeenCalledWith(expect.objectContaining({
+      wakeId: "comment-wake",
+      reason: `Companion comment already delivered: comment ${COMMENT} from the resolving run of interaction ${CARD} was delivered to succeeded run resolution-run`,
+    }));
+    expect(transaction.claimDeferredWakeForPromotion).not.toHaveBeenCalled();
+    expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+    expect(transaction.getInteractionReplayFacts).not.toHaveBeenCalled();
+    expect(result.outcome.kind).not.toBe("promoted");
+  });
+
+  it("promotes it when a person's comment is in the batch", async () => {
+    const fresh = { ...reviewComment, id: "fresh", authorAgentId: null, authorUserId: "riley", createdByRunId: null };
+    const seed = { ...commentSeed, wakeCommentIds: [COMMENT, "fresh"] };
+    const { result, transaction } = await drain(commentWake({ queuedCommentIds: [COMMENT, "fresh"],
+      payload: { issueId: ISSUE.id, mutation: "comment", commentId: "fresh", _paperclipWakeContext: seed }, deferredContextSeed: seed }),
+    resolutionRun, { comments: [reviewComment, fresh] });
+    expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the comment was edited after the run received it", async () => {
+    const { result } = await drain(commentWake(), resolutionRun, { comments: [{ ...reviewComment, updatedAt: "2026-10-10T20:05:00.000Z" }] });
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when a person resolved the card", async () => {
+    const { result } = await drain(commentWake(), resolutionRun,
+      { interaction: interaction({ resolvedByAgentId: null, resolvedByUserId: "riley", resolvedByRunId: null }) });
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("promotes it when the finishing run was woken by something other than the card", async () => {
+    const run = { ...resolutionRun, contextSnapshot: { ...resolutionRun.contextSnapshot, source: "issue.comment" } };
+    const { result } = await drain(commentWake(), run);
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it.each(["failed", "cancelled", "timed_out"])("never reads companion facts behind a %s run", async (status) => {
+    const { result, transaction } = await drain(commentWake(), { ...resolutionRun, status });
+    expect(transaction.getCompanionCommentReplayFacts).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("never reads companion facts behind another agent's run (the reviewer's own run, comment-first order)", async () => {
+    const { result, transaction } = await drain(commentWake(), { ...resolutionRun, id: "review-run", agentId: REVIEWER });
+    expect(transaction.getCompanionCommentReplayFacts).not.toHaveBeenCalled();
+    expect(result.outcome.kind).toBe("promoted");
+  });
+
+  it("never reads companion facts for an interaction wake (MER-646's rule is unchanged)", async () => {
+    const resolution = wakeCandidate({ id: "resolution-wake", agentId: OWNER, requestedByActorType: "agent", requestedByActorId: REVIEWER,
+      preservesIndependentContinuation: true, payload: { issueId: ISSUE.id, interactionId: CARD, mutation: "interaction" },
+      deferredContextSeed: { source: "issue.interaction.reject", interactionId: CARD } });
+    const { transaction } = await drain(resolution, resolutionRun);
+    expect(transaction.getCompanionCommentReplayFacts).not.toHaveBeenCalled();
+    expect(transaction.getInteractionReplayFacts).toHaveBeenCalledTimes(1);
   });
 });
