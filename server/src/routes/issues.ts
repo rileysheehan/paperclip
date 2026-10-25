@@ -5497,6 +5497,36 @@ export function issueRoutes(
     return (await canActorReadProject(req, project)) ? project : null;
   }
 
+  /**
+   * May this actor put an issue it creates or edits into this project?
+   * Every actor needs `project:read` on it, except a task-bridge key: those
+   * stay shut out of the project APIs, so `project:read` refuses them even in
+   * their own lane. A bridge key may select a project only when the project is
+   * named in the key's own project boundary AND the key's agent could read it
+   * itself (low-trust boundary and project privacy still apply). The key
+   * narrows its agent's reach; it never widens it.
+   */
+  async function canActorSelectIssueProject(
+    req: Request,
+    project: { id: string; companyId: string },
+  ) {
+    if (!isTaskBridgeKeyActor(req)) return canActorReadProject(req, project);
+    const scope = req.actor.keyScope;
+    if (scope?.kind !== "task_bridge") return false;
+    const allowedProjectIds = [
+      ...(typeof scope.projectId === "string" ? [scope.projectId] : []),
+      ...(Array.isArray(scope.projectIds) ? scope.projectIds : []),
+    ];
+    if (!allowedProjectIds.includes(project.id)) return false;
+    const { keyScope: _taskBridgeScope, ...keyAgentActor } = req.actor;
+    const agentDecision = await access.decide({
+      actor: keyAgentActor,
+      action: "project:read",
+      resource: { type: "project", companyId: project.companyId, projectId: project.id },
+    });
+    return agentDecision.allowed;
+  }
+
   async function assertCanManageIssuePrivacy(
     req: Request,
     res: Response,
@@ -13203,12 +13233,7 @@ export function issueRoutes(
         res.status(404).json({ error: "Project not found" });
         return;
       }
-      const projectDecision = await access.decide({
-        actor: req.actor,
-        action: "project:read",
-        resource: { type: "project", companyId, projectId: selectedProject.id },
-      });
-      if (!projectDecision.allowed) {
+      if (!(await canActorSelectIssueProject(req, selectedProject))) {
         res.status(404).json({ error: "Project not found" });
         return;
       }
