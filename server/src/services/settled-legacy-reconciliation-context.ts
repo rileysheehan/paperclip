@@ -3,6 +3,7 @@ import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActi
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
+import { recordedOwnProcessIds } from "./conversation-continuation.js";
 
 /** Board-only read surface. Never creates evidence, reopens an action or queues work. */
 export async function settledLegacyReconciliationContext(db: Db, issue: typeof issues.$inferSelect, actionId: string) {
@@ -26,7 +27,9 @@ export async function settledLegacyReconciliationContext(db: Db, issue: typeof i
       (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== issue.id || run.status !== "cancelled") {
     throw conflict("The stopped execution or its owner changed. Inspect the current run.");
   }
-  for (const pid of [run.processPid, run.processGroupId ? -run.processGroupId : null]) {
+  // A recycled PID, or the group it led, is another process's (recordedOwnProcessIds).
+  const own = await recordedOwnProcessIds(run);
+  for (const pid of [own.pid, own.group]) {
     if (!pid) continue;
     try { process.kill(pid, 0); }
     catch (error) {
