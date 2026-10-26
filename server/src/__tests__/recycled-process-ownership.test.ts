@@ -185,6 +185,16 @@ describeEmbeddedPostgres("recycled process ownership", () => {
       expect(await recordedOwnProcessIds(run)).toEqual({ pid: own.pid, group: -own.pid! });
     });
 
+    it.each([
+      ["a fallback stamp taken after spawn", 3_000],
+      ["a stamp in the same second", 500],
+    ])("keeps a genuine PID and group recorded with %s", async (_label, laterBy) => {
+      const own = spawnGroupLeader();
+      const run = { processPid: own.pid!, processGroupId: own.pid!,
+        processStartedAt: new Date((await startedAt(own.pid!)).getTime() + laterBy) };
+      expect(await recordedOwnProcessIds(run)).toEqual({ pid: own.pid, group: -own.pid! });
+    });
+
     it.each(["no recorded start", "unreadable start"])("keeps both ids with %s", async mode => {
       const other = spawnGroupLeader();
       const run = { processPid: other.pid!, processGroupId: other.pid!,
@@ -224,6 +234,7 @@ describeEmbeddedPostgres("recycled process ownership", () => {
 
     it.each([
       ["genuine live leader", "genuine"],
+      ["genuine live leader recorded with a fallback stamp after spawn", "fallback"],
       ["no recorded start", "no_start"],
       ["unreadable identity", "unreadable"],
       ["orphaned members of the run's own group", "orphaned"],
@@ -245,6 +256,7 @@ describeEmbeddedPostgres("recycled process ownership", () => {
         const child = spawnGroupLeader();
         proc = { processPid: child.pid!, processGroupId: child.pid!,
           processStartedAt: mode === "genuine" ? await startedAt(child.pid!)
+            : mode === "fallback" ? new Date((await startedAt(child.pid!)).getTime() + 3_000)
             : mode === "no_start" ? null : await recycledStart(child.pid!) };
       }
       const runId = await seedRun(f, f.auditorId, proc, "issue_reassigned");
@@ -295,7 +307,7 @@ describeEmbeddedPostgres("recycled process ownership", () => {
       await request(boardApp()).get(contextUrl(f, hold.actionId)).expect(200);
     });
 
-    it.each(["genuine", "unreadable", "orphaned"])("refuses evidence while the held run may still own a process: %s", async mode => {
+    it.each(["genuine", "fallback", "unreadable", "orphaned"])("refuses evidence while the held run may still own a process: %s", async mode => {
       const f = await seed();
       let proc: ProcessFields;
       if (mode === "orphaned") {
@@ -304,7 +316,9 @@ describeEmbeddedPostgres("recycled process ownership", () => {
       } else {
         const child = spawnGroupLeader();
         proc = { processPid: child.pid!, processGroupId: child.pid!,
-          processStartedAt: mode === "genuine" ? await startedAt(child.pid!) : await recycledStart(child.pid!) };
+          processStartedAt: mode === "genuine" ? await startedAt(child.pid!)
+            : mode === "fallback" ? new Date((await startedAt(child.pid!)).getTime() + 3_000)
+            : await recycledStart(child.pid!) };
       }
       const hold = await seedSettledHold(f, proc);
       fault.unreadable = mode === "unreadable";
