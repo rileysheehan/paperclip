@@ -77,6 +77,9 @@ describe("hermes-local never books prose as cost (MER-1536)", () => {
     ["test timings", "38 tests passed; spent 12.4s in the suite. Cost: 3 retries."],
     ["a dollar amount the agent wrote", "Verification finished.\nTotal cost: $29\nCost: $0.42"],
     ["a token line the agent wrote", "tokens: 500 in, 200 out per frame"],
+    // Live 2026-10-26, Marin's review run d3a43d9c: "cost." matched, parseFloat(".") is NaN and the
+    // whole run was recorded adapter_failed (costUsd NaN failed Paperclip's result schema).
+    ["a file name ending in cost.", "Ran src/server/execute.cost.test.ts — 22/22 passed."],
   ])("does not book cost or usage from %s", async (_shape, prose) => {
     const result = await runQuiet(`${prose}\n`);
     expectNoMoney(result);
