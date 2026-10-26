@@ -8,7 +8,7 @@ import { notifyExecutionRunWork } from "./execution-control-notifications.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
-import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
+import { claimedAdapterType, conversationRecoveryActionPredicate, getConversationOwnershipBlocker, recordedOwnProcessIds } from "./conversation-continuation.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -207,10 +207,9 @@ async function validateExecutionReconciliationInScope(
   }
   // A retained remote source's PIDs belong to its sandbox, not this server.
   // Its exact lease receipts above replace host-local process probes.
-  for (const pid of checkLocalProcesses ? [
-    run.processPid,
-    run.processGroupId ? -run.processGroupId : null,
-  ] : []) {
+  // A recycled PID, or the group it led, is another process's (recordedOwnProcessIds).
+  const own = checkLocalProcesses ? await recordedOwnProcessIds(run) : null;
+  for (const pid of own ? [own.pid, own.group] : []) {
     if (!pid) continue;
     try {
       process.kill(pid, 0);
