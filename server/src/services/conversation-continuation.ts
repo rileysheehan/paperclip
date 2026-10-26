@@ -102,23 +102,28 @@ function processMayBeAlive(pid: number): boolean {
   }
 }
 
-/** True only when the run's recorded PID now names a different process: the number is live, and its
- * readable start time differs from the one recorded at spawn. A missing record or an unreadable start
- * time is not proof, so callers keep treating the old process as possibly alive.
+/** True only when the run's recorded PID now names a later process: the number is live and its readable
+ * start time falls in a later second than the one recorded at spawn. `ps` reports whole seconds, and when
+ * the spawn-time read failed the run recorded a timestamp taken after its process started, so the run's own
+ * process never reads as later. A missing record, an unreadable start time or an earlier or equal second is
+ * not proof, so callers keep treating the old process as possibly alive.
  */
 export async function recordedPidWasRecycled(run: {
   processPid: number | null; processStartedAt: Date | null;
 }): Promise<boolean> {
   if (run.processPid === null || !run.processStartedAt || !processMayBeAlive(run.processPid)) return false;
   const observed = await readProcessStartedAt(run.processPid).catch(() => null);
-  return Boolean(observed && new Date(observed).getTime() !== run.processStartedAt.getTime());
+  const observedTime = observed ? new Date(observed).getTime() : NaN;
+  return Number.isFinite(observedTime)
+    && Math.floor(observedTime / 1_000) > Math.floor(run.processStartedAt.getTime() / 1_000);
 }
 
 /** Host ids whose liveness can still show the run's own provider process: the PID unless it was recycled,
  * and the process group unless the run led that group (pgid === pid) and its leader's PID was recycled.
- * The OS does not hand out a PID while a process group of that id exists, so a newer process holding the
- * leader's number means the run's group had already ended; a live group of that id now belongs to the
- * newer process. A group the run did not lead has no recorded identity and is always probed.
+ * A PID is not reused while a process group with that id exists (POSIX XBD 4.14, Process ID Reuse), so a
+ * later process holding the leader's number means the run's group had already ended; a live group of that
+ * id now belongs to the later process. A group the run did not lead has no recorded identity and is always
+ * probed.
  */
 export async function recordedOwnProcessIds(run: {
   processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
