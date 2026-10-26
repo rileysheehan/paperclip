@@ -102,6 +102,35 @@ function processMayBeAlive(pid: number): boolean {
   }
 }
 
+/** True only when the run's recorded PID now names a different process: the number is live, and its
+ * readable start time differs from the one recorded at spawn. A missing record or an unreadable start
+ * time is not proof, so callers keep treating the old process as possibly alive.
+ */
+export async function recordedPidWasRecycled(run: {
+  processPid: number | null; processStartedAt: Date | null;
+}): Promise<boolean> {
+  if (run.processPid === null || !run.processStartedAt || !processMayBeAlive(run.processPid)) return false;
+  const observed = await readProcessStartedAt(run.processPid).catch(() => null);
+  return Boolean(observed && new Date(observed).getTime() !== run.processStartedAt.getTime());
+}
+
+/** Host ids whose liveness can still show the run's own provider process: the PID unless it was recycled,
+ * and the process group unless the run led that group (pgid === pid) and its leader's PID was recycled.
+ * The OS does not hand out a PID while a process group of that id exists, so a newer process holding the
+ * leader's number means the run's group had already ended; a live group of that id now belongs to the
+ * newer process. A group the run did not lead has no recorded identity and is always probed.
+ */
+export async function recordedOwnProcessIds(run: {
+  processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
+}): Promise<{ pid: number | null; group: number | null }> {
+  const recycled = await recordedPidWasRecycled(run);
+  return {
+    pid: recycled ? null : run.processPid,
+    group: run.processGroupId === null || (recycled && run.processGroupId === run.processPid)
+      ? null : -run.processGroupId,
+  };
+}
+
 /** A terminal conversation row does not prove that its execution authority ended.
  * Other adapters keep their existing bootstrap and ownership protocols.
  */
@@ -151,14 +180,11 @@ export async function getConversationOwnershipBlocker(db: Db, companyId: string,
       // A separate local lease keeps the existing host process checks below.
       if (leases.every(lease => lease.provider !== "local")) continue;
     }
-    let pidAlive = run.processPid !== null && processMayBeAlive(run.processPid);
-    if (pidAlive && run.processStartedAt) {
-      // A recycled PID cannot keep an old task blocked. An unreadable identity
-      // stays conservative; the original process may still own execution.
-      const observed = await readProcessStartedAt(run.processPid!).catch(() => null);
-      if (observed && new Date(observed).getTime() !== run.processStartedAt.getTime()) pidAlive = false;
-    }
-    const groupAlive = run.processGroupId !== null && processMayBeAlive(-run.processGroupId);
+    // A recycled PID, or the group it led, cannot keep an old task blocked. An
+    // unreadable identity stays conservative; the original process may still own execution.
+    const own = await recordedOwnProcessIds(run);
+    const pidAlive = own.pid !== null && processMayBeAlive(own.pid);
+    const groupAlive = own.group !== null && processMayBeAlive(own.group);
     if (pidAlive || groupAlive || leaseHeld) {
       return {
         runId: run.id,
