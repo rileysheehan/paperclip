@@ -288,6 +288,29 @@ function lastSessionExitLine(stderr: string): string | null {
   return sessionId;
 }
 
+/**
+ * Hermes's own informational stderr lines. They are not errors, but they can quote text that
+ * contains an error word:
+ *
+ * - The resume banner. In quiet mode (`-Q`) Hermes prints, once, on resuming a saved session,
+ *   `↻ Resumed session <id> "<title>" (N user message(s), M total messages)`. The title is
+ *   the session's saved title (one line, at most 100 characters, whitespace collapsed by
+ *   Hermes), often generated from the task, so it can say "error" or "failed" when the run
+ *   did not ("Investigate Mercury Backups gateway shutdown error").
+ * - The exit line `session_id: <id>`.
+ *
+ * Only a whole line in exactly these shapes is skipped; anything else on stderr is still read
+ * for error words, and a nonzero exit or a timeout still fails the run on its own.
+ */
+const RESUME_BANNER_LINE_REGEX =
+  /^↻ Resumed session \S+(?: ".*")? \(\d+ user messages?, \d+ total messages\)$/;
+const SESSION_EXIT_WHOLE_LINE_REGEX = /^session_id:[ \t]*\S+$/;
+
+function isHermesStatusLine(line: string): boolean {
+  const t = line.trimEnd();
+  return RESUME_BANNER_LINE_REGEX.test(t) || SESSION_EXIT_WHOLE_LINE_REGEX.test(t);
+}
+
 function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   const combined = stdout + "\n" + stderr;
   const result: ParsedOutput = {};
@@ -326,6 +349,7 @@ function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   if (stderr.trim()) {
     const errorLines = stderr
       .split("\n")
+      .filter((line) => !isHermesStatusLine(line))
       .filter((line) => /error|exception|traceback|failed/i.test(line))
       .filter((line) => !/INFO|DEBUG|warn/i.test(line)); // skip log-level noise
     if (errorLines.length > 0) {
