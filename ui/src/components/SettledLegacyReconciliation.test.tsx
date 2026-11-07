@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { ExecutionBlockerNotice } from "./ExecutionBlockerNotice";
+import { SettledLegacyReconciliationGate } from "./SettledLegacyReconciliation";
 import { issuesApi } from "../api/issues";
 vi.mock("../api/issues", () => ({ issuesApi: { reconciliationContext: vi.fn(), resolveRecoveryAction: vi.fn() } }));
 vi.mock("../api/agents", () => ({ agentsApi: { retryFailedRun: vi.fn() } }));
@@ -20,7 +20,7 @@ const context = { issueId: "issue", actionId: "action", runId: "run", ownerAgent
 const onRetried = vi.fn();
 async function render(user: string | null = "riley") {
   await act(async () => root.render(<QueryClientProvider client={client}>
-    <ExecutionBlockerNotice companyId="company" issueId="issue" blocker={blocker} boardUserId={user} onRetried={onRetried} />
+    <SettledLegacyReconciliationGate issueId="issue" blocker={blocker as never} boardUserId={user} onResolved={onRetried} />
   </QueryClientProvider>));
 }
 function button(text: string) { return [...document.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent === text)!; }
@@ -108,4 +108,15 @@ it("shows a failed evidence read without a submit path", async () => {
   await render(); await click("Record execution evidence");
   expect(document.querySelector('[role="alert"]')?.textContent).toContain("source changed");
   expect(button("Submit evidence and continue")).toBeUndefined(); expect(issuesApi.resolveRecoveryAction).not.toHaveBeenCalled();
+});
+it("renders nothing unless the hold is a settled legacy one that cannot continue or retry (MER-2017 gate)", async () => {
+  for (const change of [{ cause: "execution_owner_active" }, { runStatus: "failed" }, { canContinue: true },
+    { canRetry: true }, { recoveryActionId: null }, { runId: null }]) {
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      <SettledLegacyReconciliationGate issueId="issue" blocker={{ ...blocker, ...change } as never} boardUserId="riley"
+        onResolved={onRetried} className="gate" />
+    </QueryClientProvider>));
+    expect(box.innerHTML, JSON.stringify(change)).toBe("");
+  }
+  await render(); expect(button("Record execution evidence")).toBeDefined();
 });

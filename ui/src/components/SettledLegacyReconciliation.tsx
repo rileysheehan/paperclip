@@ -4,6 +4,21 @@ import { issuesApi, type SettledLegacyReconciliationContext } from "../api/issue
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "./ui/dialog";
 
+/** The form only for a board user on a settled legacy hold that cannot continue or retry (the conditions
+ * ExecutionBlockerNotice used before 2026.1106.0 stopped passing it the blocker). Nothing renders otherwise. */
+export function SettledLegacyReconciliationGate({ issueId, blocker, boardUserId, onResolved, className }: {
+  issueId: string; blocker: ExecutionBlocker | null | undefined; boardUserId: string | null | undefined;
+  onResolved: () => void; className?: string;
+}) {
+  if (!boardUserId || !blocker?.recoveryActionId || !blocker.runId ||
+      blocker.cause !== "legacy_execution_requires_reconciliation" || blocker.runStatus !== "cancelled" ||
+      blocker.canContinue || blocker.canRetry) return null;
+  return <div className={className}>
+    <SettledLegacyReconciliation key={`${issueId}:${blocker.recoveryActionId}:${blocker.runId}:${boardUserId}`}
+      issueId={issueId} blocker={blocker} onResolved={onResolved} />
+  </div>;
+}
+
 /** A human records evidence through the native board-only resolver; no agent attestation. */
 export function SettledLegacyReconciliation({ issueId, blocker, onResolved }: {
   issueId: string; blocker: ExecutionBlocker; onResolved: () => void;
