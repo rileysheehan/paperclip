@@ -17,7 +17,7 @@ import { trackRecentProject } from "@/lib/recent-projects";
 import { Settings as ChatSettings } from "lucide-react";
 import { agentDetailHref } from "./agent-detail-navigation";
 import { ExecutionBlockerNotice } from "../components/ExecutionBlockerNotice";
-import { SettledLegacyReconciliation } from "../components/SettledLegacyReconciliation";
+import { SettledLegacyReconciliationGate } from "../components/SettledLegacyReconciliation";
 import type { TaskComposerPause } from "../components/task-chat/TaskChatPausedTakeover";
 import { TaskDetailTasksPanel } from "@/components/task-detail/TaskDetailTasksPanel";
 import { IssueCreatedFromNote } from "@/components/task-detail/IssueCreatedFromNote";
@@ -7820,15 +7820,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           )}
           {/* Mercury (MER-1063, ported onto 2026.1106.0 by MER-2016): upstream's notice now renders only the
               interruption presentation, so the board evidence form for a settled legacy hold sits beside it. */}
-          {resolvedDetailTab === "chat" && currentUserId && issue.executionBlocker?.recoveryActionId &&
-            issue.executionBlocker.runId && issue.executionBlocker.cause === "legacy_execution_requires_reconciliation" &&
-            issue.executionBlocker.runStatus === "cancelled" && !issue.executionBlocker.canContinue &&
-            !issue.executionBlocker.canRetry && (
-            <div className={shellSectionClass}>
-              <SettledLegacyReconciliation
-                key={`${issue.id}:${issue.executionBlocker.recoveryActionId}:${issue.executionBlocker.runId}:${currentUserId}`}
-                issueId={issue.id} blocker={issue.executionBlocker} onResolved={invalidateIssueDetail} />
-            </div>
+          {resolvedDetailTab === "chat" && (
+            <SettledLegacyReconciliationGate className={shellSectionClass} issueId={issue.id}
+              blocker={issue.executionBlocker} boardUserId={currentUserId} onResolved={invalidateIssueDetail} />
           )}
 
           {issue.status === "in_review" && issue.externalConversationState === "waiting" && (
