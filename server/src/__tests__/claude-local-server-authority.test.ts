@@ -61,6 +61,16 @@ describe("claude_local CLI launch withholds server-only authority (MER-806)", ()
 const fs = require("node:fs");
 const serverOnly = ${JSON.stringify(SERVER_ONLY)};
 const env = process.env;
+const leaks = () => ({
+  present: Object.keys(env).filter((k) => serverOnly.includes(k.toUpperCase())),
+  leakedValueCount: Object.values(env).filter((v) => typeof v === "string" && v.includes("synthetic-mer806-server")).length,
+});
+if (process.argv.includes("--version")) {
+  // 2026.1106.0 probes the CLI version before the run (claude-opus-5-5 needs >= 2.1.280).
+  fs.writeFileSync(env.MER806_CAPTURE_PATH + ".version", JSON.stringify(leaks()));
+  console.log("2.1.999 (Claude Code)");
+  process.exit(0);
+}
 fs.readFileSync(0, "utf8");
 fs.writeFileSync(env.MER806_CAPTURE_PATH, JSON.stringify({
   present: Object.keys(env).filter((k) => serverOnly.includes(k.toUpperCase())),
@@ -107,5 +117,8 @@ console.log(JSON.stringify({ type: "result", session_id: sid, result: "ok", usag
     expect(capture.bearer).toBe("synthetic-mer806-run-bearer");
     expect(capture.agentId).toBe("agent-mer806");
     expect(capture.anthropic).toBe("synthetic-mer806-anthropic");
+    // The version probe is a launched child too: it gets no server-only authority either.
+    const probe = JSON.parse(await fs.readFile(`${capturePath}.version`, "utf8"));
+    expect(probe).toEqual({ present: [], leakedValueCount: 0 });
   });
 });

@@ -4,7 +4,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   agentWakeupRequests,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -174,6 +176,15 @@ describeEmbeddedPostgres("typed interaction addressee admission (MER-309)", () =
       issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
+    });
+    // 2026.1106.0 authorizes every run through the company's responsible user (RESPONSIBLE_USER_UNAVAILABLE
+    // otherwise): seed that user and an active membership, as upstream's heartbeat fixtures do.
+    await db.insert(authUsers).values({
+      id: "responsible-user", name: "Fixture responsible user", email: "responsible-user@example.test",
+      createdAt: new Date(), updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId, principalId: "responsible-user", principalType: "user", status: "active", membershipRole: "member",
     });
     return companyId;
   }

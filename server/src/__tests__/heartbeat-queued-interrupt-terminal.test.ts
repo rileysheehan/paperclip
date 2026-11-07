@@ -4,7 +4,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   agentWakeupRequests,
+  authUsers,
   companies,
+  companyMemberships,
   createDb,
   heartbeatRuns,
   issueComments,
@@ -143,6 +145,16 @@ describeEmbeddedPostgres("periodic retry of a saved queued-comment interrupt", (
       defaultResponsibleUserId: "responsible-user",
       requireBoardApprovalForNewAgents: false,
     });
+    // 2026.1106.0 authorizes every run through its responsible user (RESPONSIBLE_USER_UNAVAILABLE otherwise): the
+    // company default, and the interrupting user for the run its click resumes. Seed both as active members, as
+    // upstream's heartbeat fixtures do.
+    const users = ["responsible-user", INTERRUPT_ACTOR];
+    await db.insert(authUsers).values(users.map((id) => ({
+      id, name: "Fixture user", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date(),
+    }))).onConflictDoNothing();
+    await db.insert(companyMemberships).values(users.map((principalId) => ({
+      companyId, principalId, principalType: "user", status: "active", membershipRole: "member",
+    })));
     return companyId;
   }
 
