@@ -625,17 +625,34 @@ export async function execute(
     executionResult.costUsd = parsed.costUsd;
   }
 
-  // Summary from agent response
-  if (parsed.response) {
-    executionResult.summary = parsed.response.slice(0, 2000);
+  // A run that crashed, timed out or was signalled has no final answer: its
+  // stdout is whatever Hermes printed before it stopped. Keep that text for
+  // diagnostics, but never offer it as the user-facing response.
+  const completed =
+    !result.timedOut &&
+    !result.signal &&
+    result.exitCode === 0 &&
+    !executionResult.errorMessage;
+  const response = parsed.response || "";
+
+  // Summary from agent response (a bounded display string for run lists).
+  if (completed && response) {
+    executionResult.summary = response.slice(0, 2000);
   }
 
   // Set resultJson so Paperclip can persist run metadata (used for UI display + auto-comments)
   executionResult.resultJson = {
-    result: parsed.response || "",
+    result: completed ? response : "",
     session_id: parsed.sessionId || null,
     usage: parsed.usage || null,
     cost_usd: parsed.costUsd ?? null,
+    // The complete final answer. The server's presentation resolver prefers a
+    // marked adapter final over the bounded `summary`, so long answers reach
+    // the issue comment and any bound chat intact.
+    ...(completed && response
+      ? { finalResponse: { disposition: "final", text: response } }
+      : {}),
+    ...(!completed && response ? { partialOutput: response } : {}),
   };
 
   // Store session ID for next run
