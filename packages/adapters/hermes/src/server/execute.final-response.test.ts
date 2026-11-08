@@ -53,11 +53,11 @@ describe("hermes_local final response", () => {
     expect(out.resultJson?.finalResponse).toEqual({ disposition: "final", text: LONG });
   });
 
-  it("does not offer a crashed run's partial stdout as its answer", async () => {
+  it("marks a crashed run's stdout partial instead of offering it as the answer", async () => {
     child.next = { exitCode: 1, signal: null, timedOut: false, stdout: "partial output before crash\n", stderr: "" };
     const out = await execute(ctx());
     expect(out.errorMessage).toBeTruthy();
-    expect(out.summary).toBeUndefined();
+    expect(out.summary).toBe("partial output before crash"); // failed work stays visible on the run
     expect(out.resultJson?.finalResponse).toBeUndefined();
     expect(out.resultJson?.result).toBe("");
     expect(out.resultJson?.partialOutput).toBe("partial output before crash");
