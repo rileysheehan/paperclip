@@ -10,6 +10,8 @@ export type PublicationTransportInput = {
     publication: typeof chatPublications.$inferSelect;
     payload: SafeChatPublicationPayload;
     replaceProviderMessageId?: string | null;
+    /** A superseded progress placeholder to remove once this new message is delivered. */
+    retireProviderMessageId?: string | null;
     telegramDraftControl?: TelegramDraftControl;
     beforePhotonWrite?(): Promise<void>;
     onSlackFileUploadAccepted?: (
