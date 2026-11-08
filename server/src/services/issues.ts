@@ -1414,6 +1414,30 @@ export async function resolveChatOriginPublicationBindings(
       originRunId = sourceRunId;
       continue;
     }
+    if (contextSource === "issue.children_completed" || contextSource === "issue.blockers_resolved") {
+      // A chat turn that delegated work (a child or a blocker it created)
+      // owes the conversation that work's result. The durable edge is the
+      // delegated issue's own origin run: same agent, same chat task. Any
+      // other completion stays internal.
+      const delegatedIssueId = readStringFromRecord(
+        snapshot,
+        contextSource === "issue.children_completed" ? "completedChildIssueId" : "resolvedBlockerIssueId",
+      );
+      if (!delegatedIssueId || !isUuidLike(delegatedIssueId)) return [];
+      const [delegated] = await dbOrTx
+        .select({ originRunId: issues.originRunId, createdByAgentId: issues.createdByAgentId, status: issues.status })
+        .from(issues)
+        .where(and(eq(issues.id, delegatedIssueId), eq(issues.companyId, companyId)));
+      if (
+        !delegated?.originRunId ||
+        !isUuidLike(delegated.originRunId) ||
+        delegated.createdByAgentId !== lineageAgentId ||
+        delegated.status !== "done" ||
+        delegated.originRunId === originRunId
+      ) return [];
+      originRunId = delegated.originRunId;
+      continue;
+    }
     if (contextSource?.startsWith("chat:")) {
       contextSnapshot = snapshot;
       break;
