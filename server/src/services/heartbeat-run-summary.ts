@@ -194,7 +194,9 @@ function record(value: unknown): Record<string, unknown> {
 
 function requiresChatOriginProof(source: string): boolean {
   return source === "tool_action_review" || source === "issue.monitor" || source === "native_status_decision" ||
-    source.startsWith("issue.comment") || source === "issue.update";
+    source.startsWith("issue.comment") || source === "issue.update" ||
+    // Delegated-work completion: the origin lineage decides (MER-2063).
+    source === "issue.children_completed" || source === "issue.blockers_resolved";
 }
 
 export function isExternalChatPresentationContext(
