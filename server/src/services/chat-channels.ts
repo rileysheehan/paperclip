@@ -128,6 +128,7 @@ import { createSlackTaskStart } from "./chat-channels/slack/task-start.js";
 import { createGitHubWebhookIngress } from "./chat-channels/github/webhook-ingress.js";
 import { createSlackSessionStop } from "./chat-channels/slack/session-stop.js";
 import { enqueueChatRunMilestones } from "./chat-run-publications.js";
+import { createTelegramForeignUpdates } from "./chat-channels/telegram/foreign-updates.js";
 import { createTelegramMaintenance } from "./chat-channels/telegram/maintenance.js";
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence, InboundRuntimeContext, InternalSetupState } from "./chat-channels/runtime-types.js";
 import { createChatFailedRunRetry } from "./chat-channels/failed-run-retry.js";
@@ -976,6 +977,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     admit: handlePhotonEvent,
     notify: id => { receiverWork?.changed(id); },
   });
+  const { handleTelegramForeignUpdate } = createTelegramForeignUpdates(db);
   const { handleTelegramGenerationStopped, reserveTelegramPublicationDraft } = createTelegramPublicationDrafts(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, runtimeFor, runtime, runtimeContexts, credentialFingerprint, authorizeRetainedChatSourcePublication });
   const { recordSlackFileUploadReceipt, stageSlackFilePublicationSuccess, processPendingSlackFileUploadReceipts, nextSlackReceiptAt } = createSlackFileReceipts(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runtimeFor, isExplicitOperatorPublication, recordExactOutboundPublicationLink });
   const { processPendingSlackSessionSyncs } = createSlackSessionStatus(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runIdFromMilestonePublication, resolveCredentials, fetchImpl, redactError, get slackSessionSyncSelectionBarrier() { return options.slackSessionSyncSelectionBarrier; } });
@@ -1247,6 +1249,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                         runtimeCallbackEndpoint,
                         invalidateRuntime,
                       })
+                  : undefined,
+              onTelegramForeignUpdate:
+                record.endpoint.provider === "telegram"
+                  ? (event) => handleTelegramForeignUpdate(event)
                   : undefined,
               onReaction:
                 record.endpoint.capabilities.reactions === true ||
