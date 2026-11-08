@@ -472,6 +472,15 @@ export interface ChatSdkRuntimeCallbacks {
   onTelegramGenerationStopped?(
     event: ChatSdkCallbackEvent<TelegramGenerationStoppedProof>,
   ): Promise<void> | void;
+  /**
+   * An authenticated Telegram update that may belong to another integration
+   * sharing this bot: a callback whose data is not a Paperclip action token, or
+   * a reply to a bot message. Return true when it was handed off; Paperclip
+   * then does not process it. Reached only after the webhook secret check.
+   */
+  onTelegramForeignUpdate?(
+    event: ChatSdkCallbackEvent<{ update: Record<string, unknown>; botUserId: string }>,
+  ): Promise<boolean> | boolean;
   onDiscordRootMentionAdmission?(
     event: DiscordRootMentionAdmissionEvent,
   ): Promise<boolean> | boolean;
@@ -1559,6 +1568,23 @@ function createProviderAdapter(
   }
 }
 
+/**
+ * Cheap, synchronous pre-filter for updates that might belong to another
+ * integration on the same bot. Chat SDK encodes every Paperclip action as
+ * `chat:` callback data; anything else is foreign. A reply to one of the bot's
+ * own messages is a candidate only: the service decides from its durable
+ * outbound links whether Paperclip published the replied-to message.
+ */
+export function isPossiblyForeignTelegramUpdate(update: unknown, botUserId: string): boolean {
+  if (!isRecord(update)) return false;
+  const callback = update.callback_query;
+  if (isRecord(callback))
+    return typeof callback.data === "string" && !callback.data.startsWith("chat:");
+  const message = isRecord(update.message) ? update.message : null;
+  const reply = message && isRecord(message.reply_to_message) ? message.reply_to_message : null;
+  return Boolean(reply && isRecord(reply.from) && String(reply.from.id) === botUserId);
+}
+
 function createAttachmentRecoveryDescriptor(
   provider: ChatSdkProvider,
   attachment: Attachment,
@@ -2150,6 +2176,41 @@ export class ChatSdkEndpointRuntime {
           }
           return;
         }
+        if (
+          attempt &&
+          adapter.botUserId &&
+          options.callbacks.onTelegramForeignUpdate &&
+          isPossiblyForeignTelegramUpdate(update, adapter.botUserId)
+        ) {
+          const botUserId = adapter.botUserId;
+          // Decide before Paperclip's own dispatch, inside the same HTTP
+          // acknowledgement barrier: a failed hand-off fails the webhook, so
+          // Telegram redelivers the update instead of it being dropped.
+          const task = Promise.resolve()
+            .then(() =>
+              options.callbacks.onTelegramForeignUpdate!({
+                provider: "telegram",
+                endpointId: this.endpointId,
+                event: { update: update as Record<string, unknown>, botUserId },
+              }),
+            )
+            .then((handedOff) => {
+              if (!handedOff) dispatchOwnUpdate(update, webhookOptions);
+            });
+          attempt.callbackPromises.add(task);
+          const handled = task
+            .catch((error) => {
+              if (attempt.callbackError === undefined)
+                attempt.callbackError = error;
+            })
+            .finally(() => attempt.callbackPromises.delete(task));
+          webhookOptions?.waitUntil?.(handled);
+          return;
+        }
+        dispatchOwnUpdate(update, webhookOptions);
+      };
+      const dispatchOwnUpdate = (update: Parameters<typeof processUpdate>[0], webhookOptions: Parameters<typeof processUpdate>[1]) => {
+        const attempt = this.webhookIngress.getStore();
         if (attempt && adapter.botUserId) {
           const captured = captureTelegramCallbackProvenance(
             {
