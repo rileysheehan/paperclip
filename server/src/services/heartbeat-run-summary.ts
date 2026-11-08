@@ -611,10 +611,15 @@ export function resolveHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const legacyText =
-      readCommentText(resultJson.summary) ??
-      readCommentText(resultJson.result) ??
-      readCommentText(resultJson.message);
+    // An adapter that marks its output partial (the run crashed, timed out or
+    // was signalled before a final answer) has no response to present; its
+    // summary stays on the run for diagnostics only.
+    const partial = readCommentText(resultJson.partialOutput) !== null;
+    const legacyText = partial
+      ? null
+      : readCommentText(resultJson.summary) ??
+        readCommentText(resultJson.result) ??
+        readCommentText(resultJson.message);
     if (legacyText && !NARRATION_OPENERS.test(legacyText.trimStart())) {
       return {
         text: legacyText,
