@@ -1296,4 +1296,15 @@ describe("adapter-marked final response (MER-2063)", () => {
     });
     expect(presented.text).toBeNull();
   });
+
+  it("presents nothing when a failed run's display summary is its partial output", () => {
+    const resultJson = mergeHeartbeatRunResultJson(
+      { result: "", partialOutput: "partial output before crash" },
+      "partial output before crash",
+    );
+    for (const prefer of [true, false]) {
+      const presented = resolveHeartbeatRunResponse({ resultJson, preferFinalResponseOverExistingComment: prefer });
+      expect(presented.text).toBeNull();
+    }
+  });
 });
