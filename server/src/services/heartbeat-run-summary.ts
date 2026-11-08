@@ -254,7 +254,9 @@ function record(value: unknown): Record<string, unknown> {
 function requiresChatOriginProof(source: string): boolean {
   return source === "tool_action_review" || source === "issue.monitor" || source === "native_status_decision" ||
     source.startsWith("issue.comment") || source.startsWith("issue.interaction.") ||
-    source === "external_chat.interaction.resolve" || source === "connection_intent.resolved" || source === "issue.update";
+    source === "external_chat.interaction.resolve" || source === "connection_intent.resolved" || source === "issue.update" ||
+    // Delegated-work completion: the origin lineage decides (MER-2063).
+    source === "issue.children_completed" || source === "issue.blockers_resolved";
 }
 
 export function isExternalChatPresentationContext(
