@@ -35,7 +35,8 @@ export function telegramGuidanceCommand(
     !command ||
     command === "new" ||
     command === "close" ||
-    command === "status"
+    command === "status" ||
+    command === "stop"
   )
     return null;
   if (command === "start") return "start";
@@ -135,10 +136,14 @@ export function telegramInboundControls(text: string, surfaceKind: ReturnType<ty
   // A forum topic is a native provider thread and therefore stays bound to
   // one immutable Paperclip task, but the command must still be consumed
   // as control-plane input instead of becoming a task comment/wakeup.
-  const controlCommand = linearControlCommand(text);
+  // /stop is Telegram's way to cancel the running turn. It must not wait in
+  // the conversation's FIFO behind the very run it is meant to stop.
+  const controlCommand = /^\/stop(?:@[\w.-]+)?\s*$/i.test(text.trim())
+    ? ("stop" as const)
+    : linearControlCommand(text);
   const guidanceCommand = telegramGuidanceCommand(text);
   const isForumTopic = surfaceKind === "native_thread";
-  const bypassesControlChronology = controlCommand === "status" ||
+  const bypassesControlChronology = controlCommand === "status" || controlCommand === "stop" ||
     (controlCommand === "new" && isForumTopic) || guidanceCommand !== null;
   return { controlCommand, guidanceCommand, isForumTopic, bypassesControlChronology };
 }
