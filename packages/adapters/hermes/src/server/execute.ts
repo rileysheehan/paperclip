@@ -658,8 +658,9 @@ export async function execute(
   }
 
   // A run that crashed, timed out or was signalled has no final answer: its
-  // stdout is whatever Hermes printed before it stopped. Keep that text for
-  // diagnostics, but never offer it as the user-facing response.
+  // stdout is whatever Hermes printed before it stopped. It stays visible on
+  // the run (failed work is preserved), but it is marked partialOutput so the
+  // server never presents it as the user-facing response.
   const completed =
     !result.timedOut &&
     !result.signal &&
@@ -668,7 +669,7 @@ export async function execute(
   const response = parsed.response || "";
 
   // Summary from agent response (a bounded display string for run lists).
-  if (completed && response) {
+  if (response) {
     executionResult.summary = response.slice(0, 2000);
   }
 

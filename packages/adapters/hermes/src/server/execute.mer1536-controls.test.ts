@@ -103,7 +103,8 @@ describe("hermes-local never books prose as cost (MER-1536)", () => {
     expectNoMoney(result);
     // No key at all: Paperclip's ledger then marks the run unpriced (resolveLedgerCostStatus),
     // which is different from an explicitly reported $0 receipt.
-    expect(Object.keys(result.resultJson ?? {}).sort()).toEqual(["result", "session_id"]);
+    // No money keys; the completed answer is also carried as the adapter final (MER-2063).
+    expect(Object.keys(result.resultJson ?? {}).sort()).toEqual(["finalResponse", "result", "session_id"]);
     expect(result.resultJson).toMatchObject({ result: "Done. Nothing to report.", session_id: LOCAL_ID });
   });
 });
