@@ -241,7 +241,7 @@ export function safeMilestoneText(input: {
 }): string {
   if (input.milestone === "queued") return `${input.agentName} is queued.`;
   if (input.milestone === "working") return `${input.agentName} is working…`;
-  if (input.errorCode === "slack_session_stopped")
+  if (input.errorCode === "slack_session_stopped" || input.errorCode === "chat_session_stopped")
     return `${input.agentName} stopped at your request.`;
   const taskUrl = safeChatTaskUrl(input.publicBaseUrl, input.issueId);
   const recovery =
