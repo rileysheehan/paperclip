@@ -20524,6 +20524,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
             command: "new",
             description: "Start a new task after the current one",
           },
+          { command: "stop", description: "Stop the current turn" },
           {
             command: "close",
             description: "Close the active chat conversation",

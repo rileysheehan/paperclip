@@ -113,7 +113,19 @@ type PublicationWorkerOptions = Pick<ReturnType<typeof createChatPublicationRepl
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
 };
 /** Telegram does not notify for an edit; a reply slower than this must ring. */
-export const TELEGRAM_SILENT_EDIT_LIMIT_MS = 5_000;
+/**
+ * Telegram never notifies for an edit. When an operator sets
+ * PAPERCLIP_CHAT_TELEGRAM_RING_AFTER_MS, a final answer or ask that arrives at
+ * least that long after its "…is working…" placeholder is posted as a new
+ * message (which rings) and the placeholder is retired after delivery. Unset,
+ * replies edit the placeholder in place as before.
+ */
+export function telegramRingAfterMs(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.PAPERCLIP_CHAT_TELEGRAM_RING_AFTER_MS?.trim();
+  if (!raw) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
 
 export function createChatPublicationWorker(db: Db, options: PublicationWorkerOptions) {
   const { CAPABILITIES, authorizeRetainedChatSourcePublication, claimPublicationTransportAuthorization, closeProgressToReplace, commitTaskControlCompletion, currentTaskControlPayload, endpointRecord, ensureDurablePublicationTransport, finalizePublicationFailure, hasCommittedTaskControlCompletion, hasTelegramStopSubscription, inboundWakePublicationToReplace, interactionPromptPublicationToReplace, interactionResolutionPublicationToReplace, nonDirectDestinationAllowed, postSafePublication, processReceiptReaction, progressSupersededByFastResponse, recordSlackFileUploadReceipt, redactError, reserveTelegramPublicationDraft, runOwnershipMilestoneSupersessionReason, runProgressSupersededByPublishedInteraction, runPublicationToReplace, runtimeContextForRecord, scheduleMessageProcessing, settleGitHubAutomaticPublication, stageSlackFilePublicationSuccess, taskStatusPublicationToReplace, tryProcessTeamsFilePublication, withCredentialMutationLease, receiptReactionCompletionRunId } = options;
@@ -370,7 +382,12 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
       )
       .orderBy(chatPublications.createdAt)
       .limit(1);
-    return first ? Date.now() - new Date(first.createdAt).getTime() : 0;
+    // How long the person waited between the placeholder appearing and this
+    // reply being ready. Measured from durable timestamps, not worker latency,
+    // so a backlog or retry does not turn a fast reply into a new message.
+    return first
+      ? new Date(publication.createdAt).getTime() - new Date(first.createdAt).getTime()
+      : 0;
   }
 
   async function processSelectedPublication(
@@ -735,11 +752,13 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
               // or ask would silently overwrite its "…is working…" placeholder,
               // post it as a new message (which rings) and retire the
               // placeholder after delivery instead.
+              const ringAfterMs = telegramRingAfterMs();
               const pingAsNewMessage =
                 endpoint.provider === "telegram" &&
                 placeholderTarget !== null &&
                 !["queued", "working"].includes(String(payload.progressState ?? "")) &&
-                (await providerMessageAgeMs(publication, placeholderTarget)) >= TELEGRAM_SILENT_EDIT_LIMIT_MS;
+                ringAfterMs !== null &&
+                (await providerMessageAgeMs(publication, placeholderTarget)) >= ringAfterMs;
               const replaceProviderMessageId = canEdit
                 ? (resolutionTarget ??
                   (pingAsNewMessage ? null : placeholderTarget) ??
