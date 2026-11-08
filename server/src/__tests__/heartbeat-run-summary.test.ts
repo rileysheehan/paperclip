@@ -1268,3 +1268,32 @@ describe("mergeHeartbeatRunResultJson", () => {
     });
   });
 });
+
+describe("adapter-marked final response (MER-2063)", () => {
+  const long = `${"A long, substantive answer paragraph. ".repeat(140)}END-OF-LONG`;
+
+  it("presents the complete marked final over a bounded adapter summary", () => {
+    const presented = resolveHeartbeatRunResponse({
+      resultJson: { result: long, summary: long.slice(0, 2000), finalResponse: { disposition: "final", text: long } },
+      preferFinalResponseOverExistingComment: true,
+    });
+    expect(presented.text).toBe(long);
+    expect(presented.decision.reasonCodes).toContain("adapter_output_marked_final");
+  });
+
+  it("control: without the mark the legacy summary wins and the answer is cut", () => {
+    const presented = resolveHeartbeatRunResponse({
+      resultJson: { result: long, summary: long.slice(0, 2000) },
+      preferFinalResponseOverExistingComment: true,
+    });
+    expect(presented.text?.length).toBe(2000);
+  });
+
+  it("presents nothing for an unfinished run that kept only partial output", () => {
+    const presented = resolveHeartbeatRunResponse({
+      resultJson: { result: "", partialOutput: "partial output before crash" },
+      preferFinalResponseOverExistingComment: true,
+    });
+    expect(presented.text).toBeNull();
+  });
+});
