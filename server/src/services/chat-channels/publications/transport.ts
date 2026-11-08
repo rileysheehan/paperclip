@@ -188,6 +188,23 @@ function safeCardForPublication(
   }
 
   async function postSafePublication(input: PublicationTransportInput) {
+    const sent = await postSafePublicationOnce(input);
+    if (input.retireProviderMessageId && sent && typeof sent === "object" && "id" in sent) {
+      // Best effort and after delivery only: the new message already carries
+      // the content, so failing to remove the placeholder leaves a stale
+      // "…is working…" bubble, never a missing or duplicated answer.
+      try {
+        const endpointRuntime = await runtimeFor(input.endpoint);
+        const thread = endpointRuntime.thread(input.conversation.externalThreadId);
+        await thread.adapter.deleteMessage(thread.id, input.retireProviderMessageId);
+      } catch {
+        // Ignore: see above.
+      }
+    }
+    return sent;
+  }
+
+  async function postSafePublicationOnce(input: PublicationTransportInput) {
     if (input.endpoint.provider === "speko") {
       const receipt = await voiceStore.enqueuePublication(input.endpoint.companyId, input.publication.id);
       return receipt;
