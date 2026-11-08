@@ -111,6 +111,7 @@ import { createDiscordCommands } from "./chat-channels/discord/commands.js";
 import { createSlackTaskStart } from "./chat-channels/slack/task-start.js";
 import { createGitHubWebhookIngress } from "./chat-channels/github/webhook-ingress.js";
 import { createSlackSessionStop } from "./chat-channels/slack/session-stop.js";
+import { enqueueChatRunMilestones } from "./chat-run-publications.js";
 import { createTelegramMaintenance } from "./chat-channels/telegram/maintenance.js";
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence, InboundRuntimeContext, InternalSetupState } from "./chat-channels/runtime-types.js";
 import { createChatFailedRunRetry } from "./chat-channels/failed-run-retry.js";
@@ -2036,11 +2037,41 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
       if (controlCommand) {
         const isTelegramForumTopic = telegramControls?.isForumTopic === true;
+        // /stop cancels the bound task's current run. Only a linked person may
+        // stop work, and only the run that is executing this conversation's
+        // task right now. The cancelled run's own "stopped at your request"
+        // milestone settles its placeholder, so no second reply is staged.
+        let stopRunId: string | null = null;
+        if (
+          controlCommand === "stop" &&
+          existingConversation &&
+          existingIssue &&
+          principalResolution.userId &&
+          options.heartbeat.cancelRun
+        ) {
+          const [current] = await db
+            .select({ runId: issues.executionRunId })
+            .from(issues)
+            .where(and(eq(issues.id, existingIssue.id), eq(issues.companyId, endpoint.companyId), eq(issues.assigneeAgentId, endpoint.assignedAgentId)));
+          const [run] = current?.runId
+            ? await db
+                .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, current.runId), eq(heartbeatRuns.companyId, endpoint.companyId), eq(heartbeatRuns.agentId, endpoint.assignedAgentId)))
+            : [];
+          if (run && ["queued", "running", "scheduled_retry"].includes(run.status)) stopRunId = run.id;
+        }
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
           : "No task is active in this conversation.";
         const responseText =
-          controlCommand === "status"
+          controlCommand === "stop"
+            ? !principalResolution.userId
+              ? "Only a linked Paperclip account can stop work."
+              : existingIssue
+                ? "Nothing is running in this conversation right now."
+                : "No task is active. Send a message to start one."
+            : controlCommand === "status"
             ? existingIssue
               ? `${taskLabel} — ${existingIssue.status}`
               : taskLabel
@@ -2078,6 +2109,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 updatedAt: new Date(),
               })
               .where(eq(chatDeliveries.id, activeDelivery.id));
+            if (stopRunId) return true;
             await stageAuthorizedTaskControlPublication(tx, {
               companyId: endpoint.companyId,
               endpointId: endpoint.id,
@@ -2094,6 +2126,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             return true;
           });
           if (!staged) return;
+          if (stopRunId && options.heartbeat.cancelRun) {
+            await options.heartbeat.cancelRun(stopRunId, "Stopped from the bound chat conversation", {
+              errorCode: "chat_session_stopped",
+              eventMessage: "run cancelled from chat",
+              resultJson: { cancelledByActorType: "user", cancelledByUserId: principalResolution.userId },
+              eventPayload: { endpointId: endpoint.id, conversationId: publicationBinding.conversation.id, provider: endpoint.provider },
+            });
+            await enqueueChatRunMilestones(db, { publicBaseUrl: getPublicBaseUrl() });
+          }
         } else {
           const effectContext =
             runtimeContext ??
