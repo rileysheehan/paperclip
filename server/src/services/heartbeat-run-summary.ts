@@ -269,7 +269,8 @@ export function isExternalChatPresentationContext(
     typeof context.source === "string" ? context.source.trim() : "";
   // Approvals and Board comments also resume ordinary internal tasks. Only
   // durable source-run or mirrored-comment proof authorizes an external reply.
-  if (requiresChatOriginProof(source))
+  // An Agent Chat completion turn needs the same proof (MER-2063 phase 3).
+  if (requiresChatOriginProof(source) || context.wakeReason === "chat_task_completed")
     return verifiedToolReviewChatOrigin;
   return (
     source.startsWith("chat:") ||
@@ -281,7 +282,8 @@ export function isExternalChatPresentationContext(
 export function isChatOriginPublicationCandidate(contextSnapshot: unknown): boolean {
   const context = record(contextSnapshot);
   const source = typeof context.source === "string" ? context.source.trim() : "";
-  return requiresChatOriginProof(source) || isExternalChatPresentationContext(contextSnapshot);
+  return requiresChatOriginProof(source) || context.wakeReason === "chat_task_completed" ||
+    isExternalChatPresentationContext(contextSnapshot);
 }
 
 /**
