@@ -2260,6 +2260,35 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               }, inboundActivityPublications)
             : null;
         if (!conversation && agentChatIssue) {
+          // One live binding per Agent Chat conversation and thread: an earlier
+          // row for it (left behind when the endpoint opted out and back in)
+          // is continued, never duplicated. Two live rows for one issue would
+          // publish its cards twice and wake approvals on the older row's
+          // stale inbound message (MER-2063 phase 3).
+          const prior = await taskTx
+            .select()
+            .from(chatConversations)
+            .where(and(
+              eq(chatConversations.companyId, endpoint.companyId),
+              eq(chatConversations.endpointId, endpoint.id),
+              eq(chatConversations.externalConversationId, thread.channelId),
+              eq(chatConversations.externalThreadId, thread.id),
+              eq(chatConversations.issueId, agentChatIssue.id),
+              inArray(chatConversations.state, ["active", "waiting"]),
+            ))
+            .orderBy(desc(chatConversations.sessionGeneration))
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+          if (prior) {
+            await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: agentChatIssue.id });
+            await taskTx
+              .update(chatConversations)
+              .set({ lastActivityAt: new Date(), updatedAt: new Date() })
+              .where(eq(chatConversations.id, prior.id));
+            conversation = prior;
+          }
+        }
+        if (!conversation && agentChatIssue) {
           const sessionGeneration = (latestConversation?.sessionGeneration ?? 0) + 1;
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: agentChatIssue.id });
           await taskTx
