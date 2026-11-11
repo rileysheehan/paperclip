@@ -113,6 +113,8 @@ import {
   activityLog,
   chatActions,
   chatConversations,
+  chatCompletionDeliveries,
+  chatTaskHandoffs,
   chatDeliveries,
   chatEndpoints,
   chatMessageLinks,
@@ -1206,7 +1208,8 @@ export async function resolveChatOriginPublicationBindings(
             (select coalesce(jsonb_object_agg(entry.key, entry.value), '{}'::jsonb)
              from jsonb_each(${heartbeatRuns.contextSnapshot}) as entry
              where entry.key in ('issueId', 'taskId', 'wakeCommentIds', 'wakeCommentId',
-                                 'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId'))
+                                 'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId',
+                                 'wakeReason', 'chatCompletionDeliveryIds'))
           else ${heartbeatRuns.contextSnapshot} end`,
       })
       .from(heartbeatRuns)
@@ -1452,6 +1455,37 @@ export async function resolveChatOriginPublicationBindings(
         delegated.originRunId === originRunId
       ) return [];
       originRunId = delegated.originRunId;
+      continue;
+    }
+    if (readStringFromRecord(snapshot, "wakeReason") === "chat_task_completed") {
+      // Agent Chat's native completion turn (MER-2063 phase 3). The result of
+      // work handed off from a conversation returns to the room that asked for
+      // it: follow the completed task's own origin run, which the loop then
+      // requires to be this agent's turn on this same conversation. Work
+      // requested in Paperclip itself has no chat lineage and stays there.
+      const deliveryIds = Array.isArray(snapshot.chatCompletionDeliveryIds)
+        ? (snapshot.chatCompletionDeliveryIds as unknown[]).filter((id): id is string => typeof id === "string" && isUuidLike(id))
+        : [];
+      if (deliveryIds.length === 0) return [];
+      const delegated: Array<{ originRunId: string | null; status: string }> = await dbOrTx
+        .select({ originRunId: issues.originRunId, status: issues.status })
+        .from(chatCompletionDeliveries)
+        .innerJoin(chatTaskHandoffs, and(
+          eq(chatTaskHandoffs.taskId, chatCompletionDeliveries.taskId),
+          eq(chatTaskHandoffs.companyId, chatCompletionDeliveries.companyId),
+        ))
+        .innerJoin(issues, and(eq(issues.id, chatCompletionDeliveries.taskId), eq(issues.companyId, companyId)))
+        .where(and(
+          eq(chatCompletionDeliveries.companyId, companyId),
+          inArray(chatCompletionDeliveries.id, deliveryIds),
+          eq(chatTaskHandoffs.conversationId, issueId),
+          eq(chatTaskHandoffs.agentId, lineageAgentId!),
+        ))
+        .orderBy(asc(chatCompletionDeliveries.createdAt));
+      const origin = delegated.find((task) =>
+        task.status === "done" && task.originRunId && isUuidLike(task.originRunId) && task.originRunId !== originRunId);
+      if (!origin?.originRunId) return [];
+      originRunId = origin.originRunId;
       continue;
     }
     if (contextSource?.startsWith("chat:")) {
