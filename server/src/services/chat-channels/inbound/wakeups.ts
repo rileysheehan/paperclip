@@ -16,6 +16,16 @@ import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup } from "../github/wa
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
 import type { createInboundAttachments } from "../inbound-attachments.js";
 import type { IssueAssignmentWakeupDeps } from "../../issue-assignment-wakeup.js";
+import { isConversation } from "../../agent-conversations.js";
+
+/**
+ * An Agent Chat conversation keeps ONE agent session whichever room a turn
+ * comes from: the web's turns and its /new reset key it by the issue id
+ * (MER-2063 phase 3). A per-conversation chat task keeps its identifier key.
+ */
+function conversationTaskKey(issue: { id: string; identifier: string | null; conversationAgentId?: string | null; conversationUserId?: string | null }) {
+  return isConversation(issue) ? issue.id : issue.identifier;
+}
 type InboundAttachmentResult = Awaited<ReturnType<ReturnType<typeof createInboundAttachments>["ingestAttachments"]>>;
 type WakeupOptions = Pick<ReturnType<typeof createInboundWakeAuthority>, "authorizeInboundWakeup" | "authorizeInboundWorkStart"> & {
   attachmentOmissionDetail: ReturnType<typeof createInboundAttachments>["attachmentOmissionDetail"];
@@ -372,7 +382,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         contextSource: `chat:${context.endpoint.provider}`,
         requestedByActorType: request.requestedByActorType,
         requestedByActorId: request.requestedByActorId,
-        taskKey: context.issue.identifier,
+        taskKey: conversationTaskKey(context.issue),
         wakeCommentId: request.commentId,
         chatConversationId: context.conversation.id,
         attachmentOmissionReasons: claimed.payload.attachmentOmissionReasons as
@@ -472,7 +482,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     assertDurableChatWakeupReceipt(request, receipt);
     await queueIssueAssignmentWakeup({ heartbeat: options.heartbeat, issue: context.issue,
       reason: "External chat message received", mutation: "chat_message_received",
-      contextSource: `chat:${context.endpoint.provider}`, taskKey: context.issue.identifier,
+      contextSource: `chat:${context.endpoint.provider}`, taskKey: conversationTaskKey(context.issue),
       requestedByActorType: request.requestedByActorType, requestedByActorId: request.requestedByActorId,
       wakeCommentId: request.commentId, chatConversationId: context.conversation.id,
       attachmentOmissionReasons: action.payload.attachmentOmissionReasons as Record<string, number> | undefined,
