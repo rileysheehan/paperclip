@@ -54,6 +54,17 @@ export const TELEGRAM_COMMANDS = [
   { command: "close", description: "Close the active chat conversation" },
 ] as const;
 
+/** A bot bound to Agent Chat (MER-2063 phase 3) is one ongoing conversation: no tasks to start or close. */
+export const TELEGRAM_AGENT_CHAT_COMMANDS = [
+  { command: "new", description: "Start a fresh session" },
+  { command: "stop", description: "Stop the current turn" },
+] as const;
+
+export function telegramCommandsFor(endpoint: { executionDefaults?: unknown }) {
+  const defaults = endpoint.executionDefaults as { conversationTarget?: unknown } | null | undefined;
+  return defaults?.conversationTarget === "agent_chat" ? TELEGRAM_AGENT_CHAT_COMMANDS : TELEGRAM_COMMANDS;
+}
+
 export type TelegramMaintenancePayload = {
   version: 1;
   operation: "register_commands" | "remove_endpoint" | "stop_subscription";
@@ -413,7 +424,7 @@ export function createTelegramMaintenance(db: Db, options: TelegramMaintenanceOp
           await telegramMaintenanceRequest(
             credentials.botToken,
             "setMyCommands",
-            { commands: TELEGRAM_COMMANDS },
+            { commands: telegramCommandsFor(record.endpoint) },
           );
           providerConfirmed = true;
         } else {
