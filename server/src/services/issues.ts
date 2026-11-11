@@ -620,6 +620,11 @@ export type ChatPublicationBinding = {
   endpointId: string;
 };
 
+/** A stable key for "the room(s) a reply publishes to" (MER-2063 phase 3). */
+export function chatPublicationRoomKey(bindings: ChatPublicationBinding[]): string {
+  return bindings.map((b) => `${b.endpointId}:${b.conversationId}`).sort().join("|");
+}
+
 async function resolvePublishedInteractionPromptBindings(
   dbOrTx: any,
   companyId: string,
@@ -1450,11 +1455,25 @@ export async function resolveChatOriginPublicationBindings(
           eq(chatTaskHandoffs.agentId, lineageAgentId!),
         ))
         .orderBy(asc(chatCompletionDeliveries.createdAt));
-      const origin = delegated.find((task) =>
-        task.status === "done" && task.originRunId && isUuidLike(task.originRunId) && task.originRunId !== originRunId);
-      if (!origin?.originRunId) return [];
-      originRunId = origin.originRunId;
-      continue;
+      // Every result in this reply must come from the same room (Vasco's
+      // MER-2281 review): one task without proven lineage, or tasks asked from
+      // different rooms, keep the whole reply in Paperclip. Completion
+      // preparation batches only same-room results, so this is a backstop.
+      if (delegated.length === 0 || delegated.length !== deliveryIds.length) return [];
+      if (delegated.some((task) => task.status !== "done" || !task.originRunId || !isUuidLike(task.originRunId) ||
+        task.originRunId === originRunId)) return [];
+      const rooms = new Set<string>();
+      let first: ChatPublicationBinding[] = [];
+      for (const task of delegated) {
+        const [origin] = await dbOrTx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, task.originRunId!), eq(heartbeatRuns.companyId, companyId)));
+        if (origin?.agentId !== lineageAgentId) return [];
+        const bindings = await resolveChatOriginPublicationBindings(dbOrTx, companyId, issueId, task.originRunId);
+        rooms.add(chatPublicationRoomKey(bindings));
+        if (rooms.size === 1) first = bindings;
+      }
+      if (rooms.size !== 1) return [];
+      return first;
     }
     if (contextSource?.startsWith("chat:")) {
       contextSnapshot = snapshot;
