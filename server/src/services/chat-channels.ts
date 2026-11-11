@@ -14,6 +14,7 @@ import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js
 import { createChatSdkMessageReceiver } from "./chat-channels/runtime/sdk-messages.js";
 import { admitDiscordSdkMessage } from "./chat-channels/discord/messages.js";
 import { resolveInboundConversationBinding } from "./chat-channels/inbound/conversation-binding.js";
+import { agentChatBindingEnabled, agentChatBindingRequested, findAgentChatConversation, openAgentChatConversation } from "./chat-channels/inbound/agent-chat-binding.js";
 import { githubResponseCommentService } from "./chat-github-response-comments.js";
 import { createSpekoChannelService, authorizeSpekoPublicVoiceTask, replaceSpekoChannelRuntime, SPEKO_CONVERSATION_IS_LINEAR } from "./chat-channels/speko/runtime.js";
 import { prepareDiscordRuntimeCommand } from "./chat-channels/discord/runtime-commands.js";
@@ -1774,12 +1775,32 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               ? async (conversationId, state) => state === "completed" && hasCommittedTaskControlCompletion(conversationId)
               : undefined,
         });
+      // Agent Chat binding (MER-2063): a linked person's direct messages
+      // continue their one Agent Chat conversation with this endpoint's agent.
+      // A binding left over from per-conversation task mode is not continued.
+      const agentChatUserId =
+        agentChatBindingRequested(endpoint, thread, surfaceKind, principalResolution.userId) &&
+        (await agentChatBindingEnabled(db))
+          ? principalResolution.userId
+          : null;
+      if (agentChatUserId) {
+        const target = await findAgentChatConversation(db, {
+          companyId: endpoint.companyId, agentId: endpoint.assignedAgentId, userId: agentChatUserId,
+        });
+        if (existingConversation && existingConversation.issueId !== target?.id) {
+          existingConversation = null;
+          existingIssue = null;
+        }
+      }
       const telegramControls = endpoint.provider === "telegram"
         ? telegramInboundControls(message.text, surfaceKind)
         : null;
-      const controlCommand = telegramControls
+      const rawControlCommand = telegramControls
         ? telegramControls.controlCommand
         : isLinear ? linearControlCommand(message.text) : null;
+      // In Agent Chat, /new is the conversation's own reset command: it is
+      // delivered as the message "/new", exactly as typed in Paperclip.
+      const controlCommand = agentChatUserId && rawControlCommand === "new" ? null : rawControlCommand;
       const guidanceCommand = telegramControls?.guidanceCommand ?? null;
       const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? controlCommand === "status";
       const endpointAllowed =
@@ -2088,7 +2109,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               : existingConversation
                 ? isTelegramForumTopic
                   ? telegramForumControlResponse("close", taskLabel, Boolean(existingIssue), true)
-                  : "This chat conversation is closed. Send another message to start a new task."
+                  : agentChatUserId
+                    ? "Stopped following this turn here. Your conversation continues in Paperclip; send a message to pick it up again."
+                    : "This chat conversation is closed. Send another message to start a new task."
                 : "No task is active. Send a message to start one.";
         const publicationBinding =
           existingConversation && existingIssue
@@ -2197,7 +2220,52 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         if (conversation) {
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: conversation.issueId });
         }
-        if (!conversation) {
+        const agentChatIssue =
+          !conversation && agentChatUserId && taskUserId === agentChatUserId
+            ? await openAgentChatConversation(db, taskTx, {
+                companyId: taskEndpoint.companyId, agentId: taskEndpoint.assignedAgentId, userId: agentChatUserId,
+              }, inboundActivityPublications)
+            : null;
+        if (!conversation && agentChatIssue) {
+          const sessionGeneration = (latestConversation?.sessionGeneration ?? 0) + 1;
+          await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: agentChatIssue.id });
+          await taskTx
+            .insert(chatConversations)
+            .values({
+              companyId: endpoint.companyId,
+              endpointId: endpoint.id,
+              resourceId: resource.id,
+              issueId: agentChatIssue.id,
+              externalConversationId: thread.channelId,
+              externalThreadId: thread.id,
+              sessionGeneration,
+              externalLabel: resource.label,
+              providerUrl,
+              isDirectMessage: thread.isDM,
+              communicationGuidance: buildChatCommunicationGuidance({
+                provider: taskEndpoint.provider,
+                isDirectMessage: thread.isDM,
+                communicationInstructions: taskEndpoint.communicationInstructions,
+              }),
+              state: "active",
+              lastActivityAt: new Date(),
+            })
+            .onConflictDoNothing();
+          conversation = await taskTx
+            .select()
+            .from(chatConversations)
+            .where(
+              and(
+                eq(chatConversations.endpointId, endpoint.id),
+                eq(chatConversations.externalConversationId, thread.channelId),
+                eq(chatConversations.externalThreadId, thread.id),
+                eq(chatConversations.sessionGeneration, sessionGeneration),
+              ),
+            )
+            .then((rows) => rows[0] ?? null);
+          if (conversation && conversation.issueId !== agentChatIssue.id) conversation = null;
+        }
+        if (!conversation && !agentChatIssue) {
           const [taskResource] = await taskTx.select({ executionDefaults: chatEndpointResources.executionDefaults })
             .from(chatEndpointResources).where(and(eq(chatEndpointResources.id, resource.id), eq(chatEndpointResources.endpointId, taskEndpoint.id)));
           const executionDefaults = resolveChatExecutionDefaults(taskEndpoint.executionDefaults, taskResource?.executionDefaults);
