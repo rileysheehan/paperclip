@@ -298,6 +298,7 @@ import {
   changeConsentGateService,
   touchesAgentProfileChangeConsentFields,
 } from "../services/change-consent-gate.js";
+import { TASK_SESSION_SELECTION_VIEW, taskSessionSelectionService } from "../services/task-session-selection.js";
 import {
   canActorReadHeartbeatRun,
   getHeartbeatRunReadDecisions,
@@ -603,6 +604,7 @@ export function agentRoutes(
   const svc = agentService(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
   const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
   const access = accessService(db);
+  const taskSessionSelection = taskSessionSelectionService(db, access);
   const approvalsSvc = approvalService(db);
   const budgets = budgetService(db);
   const environmentsSvc = environmentService(db);
@@ -4395,6 +4397,15 @@ export function agentRoutes(
   });
 
   router.get("/agents/:id/task-sessions", async (req, res) => {
+    // MER-2199: an agent's single-use, card-bound, metadata-only selection read.
+    // Every other agent request (no view, another view) still gets the board-only
+    // denial below, and board callers keep the unchanged full listing.
+    if (req.actor.type === "agent" && req.query.view === TASK_SESSION_SELECTION_VIEW) {
+      const result = await taskSessionSelection.read(req, req.params.id as string);
+      res.setHeader("Cache-Control", "no-store");
+      res.json(result);
+      return;
+    }
     assertBoard(req);
     const id = req.params.id as string;
     const agent = await getAccessibleResource(req, res, svc.getById(id), "Agent not found");
