@@ -212,6 +212,7 @@ type ChatRunMilestoneCandidate = {
   endpointId: string;
   conversationId: string;
   agentName: string;
+  agentChat?: boolean | null;
 };
 
 
@@ -238,6 +239,8 @@ export function safeMilestoneText(input: {
   milestone: SafeRunMilestone;
   issueId: string;
   publicBaseUrl?: string | null;
+  /** The bot is bound to Agent Chat (MER-2063 phase 3): one ongoing conversation, not a task. */
+  agentChat?: boolean | null;
 }): string {
   if (input.milestone === "queued") return `${input.agentName} is queued.`;
   if (input.milestone === "working") return `${input.agentName} is working…`;
@@ -246,7 +249,9 @@ export function safeMilestoneText(input: {
   const taskUrl = safeChatTaskUrl(input.publicBaseUrl, input.issueId);
   const recovery =
     input.milestone === "completed"
-      ? `${input.agentName} has no final response to show yet.`
+      ? input.agentChat
+        ? `${input.agentName} finished without a reply.`
+        : `${input.agentName} has no final response to show yet.`
       : input.milestone === "waiting_for_input"
       ? `${input.agentName} needs a Paperclip admin to safely recover this turn before more work can start.`
       : input.errorCode === "low_trust_isolation_unavailable"
@@ -258,10 +263,11 @@ export function safeMilestoneText(input: {
             : input.errorCode === "native_session_cleanup_quarantined"
               ? `${input.agentName} couldn't start this turn because an earlier session needs recovery. Your request is saved. Ask a Paperclip admin to recover that session before retrying; sending the request again won't repair it.`
               : `${input.agentName} stopped before completing this turn.`;
+  const where = input.agentChat ? "this conversation" : "the task";
   return `${recovery}${
     taskUrl
-      ? ` Open the task in Paperclip: ${taskUrl}`
-      : " Open the task in Paperclip for details."
+      ? ` Open ${where} in Paperclip: ${taskUrl}`
+      : ` Open ${where} in Paperclip for details.`
   }`;
 }
 
@@ -404,6 +410,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         endpointId: chatConversations.endpointId,
         conversationId: chatConversations.id,
         agentName: agents.name,
+        agentChat: sql<boolean>`coalesce((${chatEndpoints.executionDefaults} ->> 'conversationTarget') = 'agent_chat', false)`,
       })
       .from(chatRunMilestoneSource(since))
       .innerJoin(
@@ -711,6 +718,7 @@ export async function enqueueChatRunLifecycleMilestones(
                 milestone,
                 issueId: row.issueId,
                 publicBaseUrl: input.publicBaseUrl,
+                agentChat: row.agentChat === true,
               }),
               progressState: milestone,
             }),
