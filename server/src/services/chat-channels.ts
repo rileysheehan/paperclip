@@ -1817,8 +1817,27 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           companyId: endpoint.companyId, agentId: endpoint.assignedAgentId, userId: agentChatUserId,
         });
         if (existingConversation && existingConversation.issueId !== target?.id) {
-          existingConversation = null;
-          existingIssue = null;
+          // The thread's newest binding is not the Agent Chat (a task row left
+          // from per-task mode): continue the Agent Chat's own live binding on
+          // this thread if there is one, so /stop and /status still find it.
+          const live = target
+            ? await db
+                .select()
+                .from(chatConversations)
+                .where(and(
+                  eq(chatConversations.companyId, endpoint.companyId),
+                  eq(chatConversations.endpointId, endpoint.id),
+                  eq(chatConversations.externalConversationId, thread.channelId),
+                  eq(chatConversations.externalThreadId, thread.id),
+                  eq(chatConversations.issueId, target.id),
+                  inArray(chatConversations.state, ["active", "waiting"]),
+                ))
+                .orderBy(desc(chatConversations.sessionGeneration))
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : null;
+          existingConversation = live;
+          existingIssue = live ? target : null;
         }
       }
       const telegramControls = endpoint.provider === "telegram"
