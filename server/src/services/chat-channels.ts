@@ -2132,7 +2132,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             ? !principalResolution.userId
               ? "Only a linked Paperclip account can stop work."
               : existingIssue
-                ? "Nothing is running in this conversation right now."
+                ? agentChatUserId ? "Nothing is running right now." : "Nothing is running in this conversation right now."
                 : "No task is active. Send a message to start one."
             : controlCommand === "status"
             ? existingIssue
