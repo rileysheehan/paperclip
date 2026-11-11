@@ -3,6 +3,13 @@ import type { TaskWorkspaceSelection } from "./task-workspace.js";
 export interface ChatExecutionDefaults {
   projectId?: string | null;
   workspace?: TaskWorkspaceSelection | null;
+  /**
+   * Where a linked person's direct messages go. `task` (default): each chat
+   * conversation becomes its own Paperclip task. `agent_chat`: the person's
+   * direct messages continue their one Agent Chat conversation with the
+   * endpoint's agent, the same conversation shown in Paperclip. Endpoint-level.
+   */
+  conversationTarget?: "task" | "agent_chat" | null;
 }
 
 /** Provider-neutral contracts for Paperclip's native external chat subsystem. */
