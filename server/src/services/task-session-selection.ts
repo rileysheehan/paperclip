@@ -9,7 +9,8 @@ import {
 } from "@paperclipai/db";
 import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import type { RequestConfirmationPayload, RequestConfirmationResult } from "@paperclipai/shared";
-import { badRequest, forbidden } from "../errors.js";
+import { badRequest, forbidden, HttpError } from "../errors.js";
+import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
 import { logger } from "../middleware/logger.js";
 
 /**
@@ -174,7 +175,11 @@ export function taskSessionSelectionService(db: Db, access: IssueReadDecider) {
       if (!target || target.companyId !== actorCompanyId) refused("target_agent_outside_company", context);
 
       const [run] = await db
-        .select({ status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .select({
+          status: heartbeatRuns.status,
+          resultJson: heartbeatRuns.resultJson,
+          contextSnapshot: heartbeatRuns.contextSnapshot,
+        })
         .from(heartbeatRuns)
         .where(and(
           eq(heartbeatRuns.id, actorRunId),
@@ -183,6 +188,9 @@ export function taskSessionSelectionService(db: Db, access: IssueReadDecider) {
         ))
         .limit(1);
       if (!run || run.status !== "running") refused("caller_run_not_live", context);
+      // Paperclip's own run-write rule: a Stop that is still winding down revokes writes
+      // while the status still reads running. This read spends a card, so it is a write.
+      if (agentRunWritesRevoked(run)) refused("caller_run_stop_requested", context);
       const runIssueId = readNonEmptyString(run.contextSnapshot?.issueId);
       if (!runIssueId || !UUID_PATTERN.test(runIssueId)) refused("caller_run_has_no_issue", context);
 
@@ -249,28 +257,83 @@ export function taskSessionSelectionService(db: Db, access: IssueReadDecider) {
       });
       if (!authority) refused("authority_missing_expired_or_consumed", context);
 
-      // Consume the authority and read in one transaction: a failed read keeps the
-      // authority unspent, and two concurrent reads cannot both spend it.
+      // Spend the authority, recheck every condition at the moment of the spend, and
+      // read, all in one transaction. Any refusal or failure rolls the spend back, and
+      // two concurrent reads cannot both spend one card.
       return db.transaction(async (tx) => {
         const consumedAt = new Date();
-        const consumedResult: ConsumableResult = {
-          ...(authority.result as RequestConfirmationResult),
-          consumedAt: consumedAt.toISOString(),
-          consumedByRunId: actorRunId,
-        };
+        // One conditional statement carries every card condition; a spend that waited on
+        // the row lock is rechecked by Postgres against the row as it is now. The spend
+        // marker is merged in SQL, so nothing else in the result is overwritten.
         const [consumed] = await tx
           .update(issueThreadInteractions)
-          .set({ result: consumedResult, updatedAt: consumedAt })
+          .set({
+            result: sql`coalesce(${issueThreadInteractions.result}, '{}'::jsonb) || jsonb_build_object(
+              'consumedAt', ${consumedAt.toISOString()}::text,
+              'consumedByRunId', ${actorRunId}::text)`,
+            updatedAt: consumedAt,
+          })
           .where(and(
             eq(issueThreadInteractions.id, authority.id),
             eq(issueThreadInteractions.companyId, actorCompanyId),
+            eq(issueThreadInteractions.issueId, runIssueId),
             eq(issueThreadInteractions.createdByAgentId, actorAgentId),
+            eq(issueThreadInteractions.kind, "request_confirmation"),
             eq(issueThreadInteractions.status, "accepted"),
+            eq(issueThreadInteractions.effectiveResolverPolicy, "human_only"),
+            isNotNull(issueThreadInteractions.resolvedByUserId),
+            isNull(issueThreadInteractions.resolvedByAgentId),
+            sql`${issueThreadInteractions.payload}->'target'->>'key' = ${targetKey}`,
             sql`${issueThreadInteractions.result}->>'outcome' = 'accepted'`,
             sql`coalesce(${issueThreadInteractions.result}->>'consumedByRunId', ${issueThreadInteractions.result}->>'consumedAt') is null`,
           ))
-          .returning({ id: issueThreadInteractions.id });
-        if (!consumed) refused("authority_consumed_concurrently", context);
+          .returning({ id: issueThreadInteractions.id, resolvedAt: issueThreadInteractions.resolvedAt });
+        if (!consumed) refused("authority_lost_at_spend", context);
+        // The expiry, judged when the spend actually landed (after any wait on the lock).
+        const spentAt = Date.now();
+        const resolvedAtSpend = consumed.resolvedAt ? new Date(consumed.resolvedAt).getTime() : Number.NaN;
+        if (
+          !Number.isFinite(resolvedAtSpend)
+          || resolvedAtSpend > spentAt
+          || spentAt - resolvedAtSpend > TASK_SESSION_SELECTION_AUTHORITY_TTL_MS
+        ) {
+          refused("authority_expired_at_spend", context);
+        }
+
+        // The run, rechecked under Paperclip's run-write lock (FOR SHARE): a Stop and
+        // this spend serialize like any other run write.
+        let runAtSpend: Awaited<ReturnType<typeof assertAgentRunWriteAllowed>>;
+        try {
+          // Paperclip types its write transactions as Db for this helper (case-handoffs does the same).
+          runAtSpend = await assertAgentRunWriteAllowed(tx as unknown as Db, actorCompanyId, {
+            agentId: actorAgentId,
+            runId: actorRunId,
+          });
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 403) refused("caller_run_revoked_at_spend", context);
+          throw err;
+        }
+        if (
+          !runAtSpend
+          || runAtSpend.status !== "running"
+          || readNonEmptyString(runAtSpend.contextSnapshot?.issueId) !== runIssueId
+        ) {
+          refused("caller_run_not_live_at_spend", context);
+        }
+
+        // The task, rechecked after the spend: still this company's, still readable.
+        const [taskAtSpend] = await tx
+          .select({ id: issues.id })
+          .from(issues)
+          .where(and(eq(issues.id, taskKey), eq(issues.companyId, actorCompanyId)))
+          .limit(1);
+        if (!taskAtSpend) refused("task_not_found_at_spend", context);
+        const readableAtSpend = await access.decide({
+          actor,
+          action: "issue:read",
+          resource: { type: "issue", companyId: actorCompanyId, issueId: taskKey },
+        });
+        if (!readableAtSpend.allowed) refused("task_not_readable_at_spend", context);
 
         const [current] = await tx
           .select({ adapterType: agents.adapterType })

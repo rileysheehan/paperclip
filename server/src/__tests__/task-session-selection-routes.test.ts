@@ -28,6 +28,7 @@ import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { requestConfirmationCustomTargetSchema } from "@paperclipai/shared";
 import { agentRoutes } from "../routes/agents.js";
 import { accessService } from "../services/index.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import {
   summarizeTaskSessionSelection,
   TASK_SESSION_SELECTION_AUTHORITY_TTL_MS,
@@ -332,11 +333,11 @@ describeEmbeddedPostgres("GET /agents/:id/task-sessions?view=selection (MER-2199
       blocked = rows[0]!.n;
       if (blocked < 2) await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    expect(blocked).toBe(2); // both reads passed the check and wait on the consume
     release();
     await holder;
+    expect(blocked).toBe(2); // both reads passed the check and waited on the consume
     for (const res of await Promise.all(pending)) expectRefusal(res);
-    expect(refusalStages()).toEqual(["authority_consumed_concurrently", "authority_consumed_concurrently"]);
+    expect(refusalStages()).toEqual(["authority_lost_at_spend", "authority_lost_at_spend"]);
     expect(await consumed(authority.id)).toBe(f.cardRun.id);
   });
 
@@ -383,6 +384,7 @@ describeEmbeddedPostgres("GET /agents/:id/task-sessions?view=selection (MER-2199
       ["a pending card", () => ({ status: "pending", resolvedAt: null, resolvedByUserId: null, result: null })],
       ["a rejected card", () => ({ status: "rejected", resultExtra: { outcome: "rejected" } })],
       ["a cancelled card whose result still reads accepted", () => ({ status: "cancelled" })],
+      ["a card of another kind", () => ({ kind: "request_checkbox_confirmation" })],
       ["a card open to anyone", () => ({ effectiveResolverPolicy: "anyone", requestedResolverPolicy: "anyone" })],
       ["a not-creator card", () => ({ effectiveResolverPolicy: "not_creator", requestedResolverPolicy: "not_creator" })],
       ["a card resolved by an agent", () => ({ resolvedByUserId: null, resolvedByAgentId: f.ids.other })],
@@ -519,11 +521,243 @@ describeEmbeddedPostgres("GET /agents/:id/task-sessions?view=selection (MER-2199
       expect(signed.body).toMatchObject({ status: "selected", selection: { sessionId: SESSION_ID, lastRunId: f.targetRun.id } });
       expect(await consumed(authority.id)).toBe(f.liveRun.id);
 
+      // A Stop on the same run: the middleware refuses its writes; this read refuses too.
+      const another = await card();
+      await db.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "requested" } } })
+        .where(eq(heartbeatRuns.id, f.liveRun.id));
+      const write = await request(app).post(`/api/agents/${f.ids.target}/runtime-state/reset-session`)
+        .set("Authorization", `Bearer ${jwt}`).send({});
+      expect(write.status).toBe(403);
+      expect(write.body.code).toBe("agent_run_cancelled");
+      expectRefusal(await request(app).get(selectionUrl()).set("Authorization", `Bearer ${jwt}`), "caller_run_stop_requested");
+      expect(await consumed(another.id)).toBeNull();
+
       // The same signed run still gets the board-only denial everywhere else.
       const full = await request(app).get(`/api/agents/${f.ids.target}/task-sessions`).set("Authorization", `Bearer ${jwt}`);
       expect(full.status).toBe(403);
       expect(full.body.code).toBe("board_access_required");
     });
+  });
+
+  describe("a run with a Stop requested (MER-2274 F1)", () => {
+    it("is refused before any spend, as Paperclip refuses its writes", async () => {
+      await db.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "requested" } } })
+        .where(eq(heartbeatRuns.id, f.liveRun.id));
+      const authority = await card();
+      expectRefusal(await request(appFor(db, caller())).get(selectionUrl()), "caller_run_stop_requested");
+      expect(await consumed(authority.id)).toBeNull();
+    });
+  });
+
+  describe("every condition is rechecked at the spend (MER-2274 F2-F4)", () => {
+    async function waitBlocked(count = 1) {
+      for (let i = 0; i < 400; i += 1) {
+        const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity
+          where wait_event_type = 'Lock' and datname = current_database()`) as unknown as Array<{ n: number }>;
+        if (rows[0]!.n >= count) return rows[0]!.n;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return 0;
+    }
+    /** An ordinary writer holds the card row; `during` runs while the read waits at its spend. */
+    async function blockedRead(cardId: string, during: () => Promise<void>) {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let locked!: () => void;
+      const isLocked = new Promise<void>((resolve) => { locked = resolve; });
+      const holder = db.transaction(async (tx) => {
+        await tx.execute(sql`select id from issue_thread_interactions where id = ${cardId} for update`);
+        locked();
+        await gate;
+      });
+      await isLocked;
+      const pending = request(appFor(db, caller())).get(selectionUrl()).then((x) => x);
+      let blocked = 0;
+      try {
+        blocked = await waitBlocked(1);
+        await during();
+      } finally {
+        // Always free the holder, so a failed expectation never wedges the database.
+        release();
+        await holder;
+      }
+      return { blocked, res: await pending };
+    }
+
+    const cases: Array<[string, () => Promise<void>, string]> = [
+      ["the run is cancelled", async () => {
+        await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, f.liveRun.id));
+      }, "caller_run_revoked_at_spend"],
+      ["a Stop is requested", async () => {
+        await db.update(heartbeatRuns).set({ resultJson: { executionCancellation: { state: "requested" } } })
+          .where(eq(heartbeatRuns.id, f.liveRun.id));
+      }, "caller_run_revoked_at_spend"],
+      ["the run finishes", async () => {
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, f.liveRun.id));
+      }, "caller_run_not_live_at_spend"],
+      ["the task moves to another company", async () => {
+        await db.update(issues).set({ companyId: f.foreignCompanyId }).where(eq(issues.id, f.task.id));
+      }, "task_not_found_at_spend"],
+      ["the task moves into a private project", async () => {
+        const [privateProject] = await db.select({ id: projects.id }).from(projects)
+          .where(eq(projects.id, f.privateTask.projectId!));
+        await db.update(issues).set({ projectId: privateProject!.id }).where(eq(issues.id, f.task.id));
+        const decision = await accessService(db).decide({
+          actor: caller(), action: "issue:read",
+          resource: { type: "issue", companyId: f.companyId, issueId: f.task.id },
+        });
+        expect(decision.allowed).toBe(false); // control: the change really made it unreadable
+      }, "task_not_readable_at_spend"],
+    ];
+    it.each(cases)("refuses and leaves the card unspent when, while the read waits, %s", async (_label, during, stage) => {
+      const authority = await card();
+      const { blocked, res } = await blockedRead(authority.id, during);
+      expect(blocked).toBe(1);
+      expectRefusal(res, stage);
+      expect(await consumed(authority.id)).toBeNull();
+    }, 30_000);
+
+    const cardChanges: Array<[string, () => Record<string, unknown>]> = [
+      ["cancelled", () => ({ status: "cancelled" })],
+      ["reopened to any resolver", () => ({ effectiveResolverPolicy: "anyone" })],
+      ["left with no resolving user", () => ({ resolvedByUserId: null })],
+      ["marked resolved by an agent", () => ({ resolvedByAgentId: f.ids.other })],
+      ["moved to another issue", () => ({ issueId: f.otherIssue.id })],
+      ["re-attributed to another agent", () => ({ createdByAgentId: f.ids.other })],
+      ["changed to another kind", () => ({ kind: "ask_user_questions" })],
+      ["retargeted to another task", () => ({ payload: { version: 1, prompt: `Targetina ${f.task.identifier}`,
+        target: { type: "custom", key: taskSessionSelectionTargetKey(f.ids.target, f.noSessionTask.id) } } })],
+      ["given a rejected outcome", () => ({ result: { version: 1, outcome: "rejected" } })],
+      ["spent by another run", () => ({ result: { version: 1, outcome: "accepted", consumedByRunId: f.cardRun.id } })],
+    ];
+    it.each(cardChanges)("refuses at the spend when the card is %s while the read waits", async (_label, change) => {
+      const authority = await card();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let locked!: () => void;
+      const isLocked = new Promise<void>((resolve) => { locked = resolve; });
+      const holder = db.transaction(async (tx) => {
+        await tx.execute(sql`select id from issue_thread_interactions where id = ${authority.id} for update`);
+        locked();
+        await gate;
+        await tx.update(issueThreadInteractions).set(change() as never).where(eq(issueThreadInteractions.id, authority.id));
+      });
+      await isLocked;
+      const pending = request(appFor(db, caller())).get(selectionUrl()).then((x) => x);
+      let blocked = 0;
+      try {
+        blocked = await waitBlocked(1);
+      } finally {
+        release();
+        await holder;
+      }
+      expect(blocked).toBe(1);
+      expectRefusal(await pending, "authority_lost_at_spend");
+      expect(await consumed(authority.id)).not.toBe(f.liveRun.id);
+    });
+
+    it("refuses when the 24-hour authority expires while the read waits", async () => {
+      const resolvedAt = new Date(Date.now() - TASK_SESSION_SELECTION_AUTHORITY_TTL_MS + 2_500);
+      const authority = await card({ resolvedAt });
+      const { blocked, res } = await blockedRead(authority.id, async () => {
+        while (Date.now() < resolvedAt.getTime() + TASK_SESSION_SELECTION_AUTHORITY_TTL_MS + 1_000) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      });
+      expect(blocked).toBe(1);
+      expectRefusal(res, "authority_expired_at_spend");
+      expect(await consumed(authority.id)).toBeNull();
+    }, 30_000);
+
+    it("control: with nothing changed while it waits, the read is served", async () => {
+      const authority = await card();
+      const { blocked, res } = await blockedRead(authority.id, async () => {});
+      expect(blocked).toBe(1);
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("selected");
+      expect(await consumed(authority.id)).toBe(f.liveRun.id);
+    }, 30_000);
+  });
+
+  it("rolls the spend back on a failed session read, with a generic 500", async () => {
+    const authority = await card();
+    await db.execute(sql`alter table agent_task_sessions rename column session_params_json to session_params_json_mer2199`);
+    let res: request.Response;
+    try {
+      res = await request(appFor(db, caller())).get(selectionUrl());
+    } finally {
+      await db.execute(sql`alter table agent_task_sessions rename column session_params_json_mer2199 to session_params_json`);
+    }
+    expect(res!.status).toBe(500);
+    expect(JSON.stringify(res!.body)).not.toMatch(/session_params_json|select|agent_task_sessions|SECRET/i);
+    expect(await consumed(authority.id)).toBeNull();
+    expect((await request(appFor(db, caller())).get(selectionUrl())).status).toBe(200);
+  });
+
+  it("finds the matching card among many newer accepted cards for other targets on the issue", async () => {
+    const authority = await card({ resolvedAt: new Date(Date.now() - 10 * 60_000) });
+    for (let n = 0; n < 12; n += 1) {
+      await card({ taskKey: f.noSessionTask.id, resolvedAt: new Date(Date.now() - (n + 1) * 1_000) });
+    }
+    const res = await request(appFor(db, caller())).get(selectionUrl());
+    expect(res.status).toBe(200);
+    expect(res.body.status).toBe("selected");
+    expect(await consumed(authority.id)).toBe(f.liveRun.id);
+  });
+
+  it("merges the spend marker into the card result without dropping other fields", async () => {
+    const authority = await card({ resultExtra: { note: "kept" } });
+    expect((await request(appFor(db, caller())).get(selectionUrl())).status).toBe(200);
+    const [row] = await db.select({ result: issueThreadInteractions.result }).from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, authority.id));
+    expect(row!.result).toMatchObject({ version: 1, outcome: "accepted", note: "kept", consumedByRunId: f.liveRun.id });
+  });
+
+  it("serves one read in total across two live runs of the caller", async () => {
+    const authority = await card();
+    const [secondRun] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.ids.caller, status: "running", contextSnapshot: { issueId: f.finding.id },
+    }).returning();
+    const results = await Promise.all([
+      ...Array.from({ length: 4 }, () => request(appFor(db, caller())).get(selectionUrl())),
+      ...Array.from({ length: 4 }, () => request(appFor(db, caller({ runId: secondRun!.id }))).get(selectionUrl())),
+    ]);
+    expect(results.filter((res) => res.status === 200)).toHaveLength(1);
+    for (const res of results.filter((r) => r.status !== 200)) expectRefusal(res);
+    expect([f.liveRun.id, secondRun!.id]).toContain(await consumed(authority.id));
+  });
+
+  it("honours a card made by the real service and accepted by a user, and refuses one accepted by relaying a comment", async () => {
+    const svc = issueThreadInteractionService(db);
+    const issue = { id: f.finding.id, companyId: f.companyId, projectId: null, goalId: null, status: "in_progress" };
+    const input = (key: string) => ({
+      kind: "request_confirmation" as const, resolverPolicy: "human_only" as const, continuationPolicy: "wake_assignee" as const,
+      idempotencyKey: `mer2199-${key}`, sourceRunId: f.cardRun.id,
+      payload: { version: 1 as const, prompt: `Let Caller read Targetina's selection for ${f.task.identifier}, once.`,
+        target: { type: "custom" as const, key: taskSessionSelectionTargetKey(f.ids.target, f.task.id) } },
+    });
+    const idOf = (created: unknown) =>
+      ((created as { interaction?: { id: string } }).interaction ?? (created as { id: string })).id;
+
+    const relayed = idOf(await svc.create(issue, input("relay") as never, { agentId: f.ids.caller, userId: null } as never));
+    await svc.acceptInteraction(issue, relayed, {} as never,
+      { agentId: f.ids.caller, runId: f.liveRun.id, relayedHumanUserId: f.boardUserId } as never);
+    const [relayRow] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, relayed));
+    expect(relayRow).toMatchObject({ status: "accepted", resolvedByUserId: null });
+    expect(relayRow!.resolvedByAgentId).toBeTruthy();
+    expectRefusal(await request(appFor(db, caller())).get(selectionUrl()), AUTHORITY);
+
+    const human = idOf(await svc.create(issue, input("human") as never, { agentId: f.ids.caller, userId: null } as never));
+    await svc.acceptInteraction(issue, human, {} as never, { userId: f.boardUserId } as never);
+    const [humanRow] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, human));
+    expect(humanRow).toMatchObject({
+      status: "accepted", effectiveResolverPolicy: "human_only", resolvedByUserId: f.boardUserId,
+      resolvedByAgentId: null, sourceRunId: f.cardRun.id, createdByAgentId: f.ids.caller,
+    });
+    const res = await request(appFor(db, caller())).get(selectionUrl());
+    expect(res.status).toBe(200);
+    expect(await consumed(human)).toBe(f.liveRun.id);
+    expect(await consumed(relayed)).toBeNull();
   });
 
   describe("board-only controls are unchanged", () => {
