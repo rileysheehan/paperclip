@@ -7,7 +7,7 @@ import {
   issues,
   issueThreadInteractions,
 } from "@paperclipai/db";
-import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type { RequestConfirmationPayload, RequestConfirmationResult } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError } from "../errors.js";
 import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -284,20 +284,21 @@ export function taskSessionSelectionService(db: Db, access: IssueReadDecider) {
             isNotNull(issueThreadInteractions.resolvedByUserId),
             isNull(issueThreadInteractions.resolvedByAgentId),
             sql`${issueThreadInteractions.payload}->'target'->>'key' = ${targetKey}`,
+            sql`${issueThreadInteractions.payload}->'target'->>'type' = 'custom'`,
+            isNotNull(issueThreadInteractions.sourceRunId),
+            ne(issueThreadInteractions.sourceRunId, actorRunId),
             sql`${issueThreadInteractions.result}->>'outcome' = 'accepted'`,
             sql`coalesce(${issueThreadInteractions.result}->>'consumedByRunId', ${issueThreadInteractions.result}->>'consumedAt') is null`,
           ))
-          .returning({ id: issueThreadInteractions.id, resolvedAt: issueThreadInteractions.resolvedAt });
+          .returning({
+            id: issueThreadInteractions.id,
+            resolvedAt: issueThreadInteractions.resolvedAt,
+            payload: issueThreadInteractions.payload,
+          });
         if (!consumed) refused("authority_lost_at_spend", context);
-        // The expiry, judged when the spend actually landed (after any wait on the lock).
-        const spentAt = Date.now();
-        const resolvedAtSpend = consumed.resolvedAt ? new Date(consumed.resolvedAt).getTime() : Number.NaN;
-        if (
-          !Number.isFinite(resolvedAtSpend)
-          || resolvedAtSpend > spentAt
-          || spentAt - resolvedAtSpend > TASK_SESSION_SELECTION_AUTHORITY_TTL_MS
-        ) {
-          refused("authority_expired_at_spend", context);
+        // The words Riley read, as they stand at the spend.
+        if (!textNames(consumed.payload as RequestConfirmationPayload, [taskIssue.identifier!, targetName?.name ?? ""])) {
+          refused("authority_lost_at_spend", context);
         }
 
         // The run, rechecked under Paperclip's run-write lock (FOR SHARE): a Stop and
@@ -356,6 +357,17 @@ export function taskSessionSelectionService(db: Db, access: IssueReadDecider) {
             eq(agentTaskSessions.taskKey, taskKey),
           ))
           .limit(2);
+        // The expiry, judged last, after every wait in this transaction (the card row,
+        // the run row's FOR SHARE, the reads): nothing is served after the window ends.
+        const servedAt = Date.now();
+        const resolvedAtSpend = consumed.resolvedAt ? new Date(consumed.resolvedAt).getTime() : Number.NaN;
+        if (
+          !Number.isFinite(resolvedAtSpend)
+          || resolvedAtSpend > servedAt
+          || servedAt - resolvedAtSpend > TASK_SESSION_SELECTION_AUTHORITY_TTL_MS
+        ) {
+          refused("authority_expired_at_spend", context);
+        }
         logger.info(
           { ...context, authorityId: authority.id, rows: rows.length },
           "task-session selection read served",

@@ -560,13 +560,18 @@ describeEmbeddedPostgres("GET /agents/:id/task-sessions?view=selection (MER-2199
       return 0;
     }
     /** An ordinary writer holds the card row; `during` runs while the read waits at its spend. */
-    async function blockedRead(cardId: string, during: () => Promise<void>) {
+    async function blockedRead(cardId: string, during: () => Promise<void>, lockRunInstead = false) {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => { release = resolve; });
       let locked!: () => void;
       const isLocked = new Promise<void>((resolve) => { locked = resolve; });
       const holder = db.transaction(async (tx) => {
-        await tx.execute(sql`select id from issue_thread_interactions where id = ${cardId} for update`);
+        if (lockRunInstead) {
+          // An ordinary run-row writer (no Stop): the read waits at its FOR SHARE run recheck.
+          await tx.execute(sql`update heartbeat_runs set updated_at = now() where id = ${f.liveRun.id}`);
+        } else {
+          await tx.execute(sql`select id from issue_thread_interactions where id = ${cardId} for update`);
+        }
         locked();
         await gate;
       });
@@ -629,6 +634,14 @@ describeEmbeddedPostgres("GET /agents/:id/task-sessions?view=selection (MER-2199
         target: { type: "custom", key: taskSessionSelectionTargetKey(f.ids.target, f.noSessionTask.id) } } })],
       ["given a rejected outcome", () => ({ result: { version: 1, outcome: "rejected" } })],
       ["spent by another run", () => ({ result: { version: 1, outcome: "accepted", consumedByRunId: f.cardRun.id } })],
+      ["given a non-custom target with the same key", () => ({ payload: { version: 1,
+        prompt: `Let Caller read Targetina's selection for ${f.task.identifier}, once.`,
+        target: { type: "issue_document", key: taskSessionSelectionTargetKey(f.ids.target, f.task.id) } } })],
+      ["reworded so it no longer names the task", () => ({ payload: { version: 1,
+        prompt: "Let Caller read Targetina's selection, once.",
+        target: { type: "custom", key: taskSessionSelectionTargetKey(f.ids.target, f.task.id) } } })],
+      ["left with no source run", () => ({ sourceRunId: null })],
+      ["re-attributed to the reading run", () => ({ sourceRunId: f.liveRun.id })],
     ];
     it.each(cardChanges)("refuses at the spend when the card is %s while the read waits", async (_label, change) => {
       const authority = await card();
@@ -667,6 +680,27 @@ describeEmbeddedPostgres("GET /agents/:id/task-sessions?view=selection (MER-2199
       expect(blocked).toBe(1);
       expectRefusal(res, "authority_expired_at_spend");
       expect(await consumed(authority.id)).toBeNull();
+    }, 30_000);
+
+    it("refuses when the authority expires while the read waits on the run row (MER-2278 R2-1)", async () => {
+      const resolvedAt = new Date(Date.now() - TASK_SESSION_SELECTION_AUTHORITY_TTL_MS + 2_500);
+      const authority = await card({ resolvedAt });
+      const { blocked, res } = await blockedRead(authority.id, async () => {
+        while (Date.now() < resolvedAt.getTime() + TASK_SESSION_SELECTION_AUTHORITY_TTL_MS + 1_000) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      }, true);
+      expect(blocked).toBe(1);
+      expectRefusal(res, "authority_expired_at_spend");
+      expect(await consumed(authority.id)).toBeNull();
+    }, 30_000);
+
+    it("control: a read that waits on an ordinary run-row writer, with nothing expiring, is served", async () => {
+      const authority = await card();
+      const { blocked, res } = await blockedRead(authority.id, async () => {}, true);
+      expect(blocked).toBe(1);
+      expect(res.status).toBe(200);
+      expect(await consumed(authority.id)).toBe(f.liveRun.id);
     }, 30_000);
 
     it("control: with nothing changed while it waits, the read is served", async () => {
