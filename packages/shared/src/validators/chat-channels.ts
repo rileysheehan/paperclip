@@ -5,6 +5,7 @@ import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
 export const chatExecutionDefaultsSchema = z.object({
   projectId: z.string().uuid().nullable().optional(),
   workspace: taskWorkspaceSelectionSchema.nullable().optional(),
+  conversationTarget: z.enum(["task", "agent_chat"]).nullable().optional(),
 }).strict();
 import {
   CHAT_CONCURRENCY_POLICIES,

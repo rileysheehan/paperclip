@@ -65,5 +65,7 @@ export function resolveChatExecutionDefaults(
     ...(base.workspace !== undefined ? { workspace: base.workspace } : {}),
     ...(override.projectId !== undefined ? { projectId: override.projectId } : {}),
     ...(override.workspace !== undefined ? { workspace: override.workspace } : {}),
+    // Endpoint-level only: a resource cannot redirect a person's direct messages.
+    ...(base.conversationTarget !== undefined ? { conversationTarget: base.conversationTarget } : {}),
   };
 }
