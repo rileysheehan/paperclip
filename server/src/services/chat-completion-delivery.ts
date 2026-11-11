@@ -5,6 +5,7 @@ import { and, asc, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { instanceSettingsService } from "./instance-settings.js";
+import { chatPublicationRoomKey, resolveChatOriginPublicationBindings } from "./issues.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -165,12 +166,23 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
       .orderBy(asc(deliveries.createdAt)).limit(20);
     const updates: Awaited<ReturnType<typeof taskResult>>[] = [];
     const accepted: string[] = [];
-    for (const { delivery } of rows) {
+    // One reply reports results asked from ONE room (MER-2063 phase 3, Vasco's
+    // MER-2281 review): the run's own delivery sets the room; a result asked
+    // from another room stays pending for its own completion turn.
+    const roomOf = async (task: Issue) => task.originRunId
+      ? chatPublicationRoomKey(await resolveChatOriginPublicationBindings(tx, run.companyId, issueId, task.originRunId))
+      : "";
+    const ordered = [...rows].sort((a, b) => Number(!initialIds.includes(a.delivery.id)) - Number(!initialIds.includes(b.delivery.id)));
+    let room: string | null = null;
+    for (const { delivery } of ordered) {
       const row = await loadAudience(tx, delivery.id);
       if (!row || !current(row)) {
         await tx.update(deliveries).set({ status: "superseded" }).where(eq(deliveries.id, delivery.id));
         continue;
       }
+      const taskRoom = await roomOf(row.task);
+      if (room === null) room = taskRoom;
+      else if (taskRoom !== room) continue;
       accepted.push(delivery.id); updates.push(await taskResult(tx, row.task));
       await tx.update(deliveries).set({ status: "queued", targetRunId: run.id }).where(eq(deliveries.id, delivery.id));
     }

@@ -1800,8 +1800,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         : isLinear ? linearControlCommand(message.text) : null;
       // In Agent Chat, /new is the conversation's own reset command: it is
       // delivered as the message "/new", exactly as typed in Paperclip.
-      const controlCommand = agentChatUserId && rawControlCommand === "new" ? null : rawControlCommand;
-      const guidanceCommand = telegramControls?.guidanceCommand ?? null;
+      // In Agent Chat there is nothing to close: /close only says so (Wren's MER-2280 review), it never detaches a turn.
+      const agentChatClose = Boolean(agentChatUserId) && rawControlCommand === "close";
+      const controlCommand = agentChatUserId && (rawControlCommand === "new" || rawControlCommand === "close") ? null : rawControlCommand;
+      const guidanceCommand: "start" | "task" | "unknown" | "agent_chat_close" | null =
+        agentChatClose ? "agent_chat_close" : telegramControls?.guidanceCommand ?? null;
       const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? controlCommand === "status";
       const endpointAllowed =
         endpoint.status === "verifying" || endpoint.status === "active";
@@ -1978,7 +1981,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 )
                 .then((rows) => rows[0]?.name ?? "this agent")
             : null;
-        const responseText = telegramGuidanceResponse(guidanceCommand, endpoint.botUsername, assignedAgentName);
+        const responseText = guidanceCommand === "agent_chat_close"
+          ? "Nothing to close here. /stop ends this turn; /new starts fresh."
+          : telegramGuidanceResponse(guidanceCommand, endpoint.botUsername, assignedAgentName);
         const publicationBinding =
           existingConversation && existingIssue
             ? { conversation: existingConversation, issue: existingIssue }
@@ -2074,6 +2079,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           existingConversation &&
           existingIssue &&
           principalResolution.userId &&
+          // An Agent Chat turn is stopped only by the person whose conversation it is.
+          (!existingIssue.conversationAgentId || existingIssue.conversationUserId === principalResolution.userId) &&
           options.heartbeat.cancelRun
         ) {
           const [current] = await db
@@ -2110,7 +2117,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 ? isTelegramForumTopic
                   ? telegramForumControlResponse("close", taskLabel, Boolean(existingIssue), true)
                   : agentChatUserId
-                    ? "Stopped following this turn here. Your conversation continues in Paperclip; send a message to pick it up again."
+                    ? "Nothing to close here. /stop ends this turn; /new starts fresh."
                     : "This chat conversation is closed. Send another message to start a new task."
                 : "No task is active. Send a message to start one.";
         const publicationBinding =
@@ -2217,13 +2224,39 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         taskUserId: string | null,
       ) => {
         let conversation = existingConversation;
+        // Agent Chat binding is decided again from the LOCKED endpoint and
+        // principal (MER-2063 phase 3, Vasco's MER-2281 review): the pre-lock
+        // opt-in and link may have changed. A binding to an Agent Chat
+        // conversation is continued only while it is this person's
+        // conversation with this endpoint's agent and the endpoint still opts
+        // in; otherwise it is not reused.
+        const lockedAgentChatUserId =
+          taskUserId &&
+          agentChatBindingRequested(taskEndpoint, thread, surfaceKind, taskUserId) &&
+          (await agentChatBindingEnabled(taskTx as unknown as Db))
+            ? taskUserId
+            : null;
+        if (conversation) {
+          const [bound] = await taskTx
+            .select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
+            .from(issues)
+            .where(and(eq(issues.id, conversation.issueId), eq(issues.companyId, taskEndpoint.companyId)));
+          if (
+            bound?.conversationAgentId &&
+            !(lockedAgentChatUserId &&
+              bound.conversationUserId === lockedAgentChatUserId &&
+              bound.conversationAgentId === taskEndpoint.assignedAgentId)
+          ) {
+            conversation = null;
+          }
+        }
         if (conversation) {
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: conversation.issueId });
         }
         const agentChatIssue =
-          !conversation && agentChatUserId && taskUserId === agentChatUserId
+          !conversation && lockedAgentChatUserId
             ? await openAgentChatConversation(db, taskTx, {
-                companyId: taskEndpoint.companyId, agentId: taskEndpoint.assignedAgentId, userId: agentChatUserId,
+                companyId: taskEndpoint.companyId, agentId: taskEndpoint.assignedAgentId, userId: lockedAgentChatUserId,
               }, inboundActivityPublications)
             : null;
         if (!conversation && agentChatIssue) {
@@ -2356,6 +2389,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(eq(issues.id, conversation.issueId))
                 .then((rows) => rows[0] ?? null);
         if (!issue) throw notFound("Bound task not found");
+        // Never write a person's words into another person's Agent Chat, or
+        // into a conversation with an agent other than this endpoint's.
+        if (issue.conversationAgentId && (issue.conversationUserId !== taskUserId ||
+            issue.conversationAgentId !== taskEndpoint.assignedAgentId)) {
+          throw conflict("Chat binding no longer matches this person's Agent Chat");
+        }
         const githubAgentRequiresLowTrust = taskEndpoint.provider === "github" && await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint);
         if (!taskUserId || ((githubAutomatic || githubIssue) && !principalResolution.userId) || githubAgentRequiresLowTrust) {
           await applyChatTaskReviewContainment(taskTx, endpoint, issue);
