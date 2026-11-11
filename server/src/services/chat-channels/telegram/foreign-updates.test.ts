@@ -63,4 +63,11 @@ describe("handleTelegramForeignUpdate", () => {
     const { handleTelegramForeignUpdate } = createTelegramForeignUpdates(fakeDb(false), { env, fetchImpl });
     await expect(handleTelegramForeignUpdate(event(tap("mcb:a:1")))).rejects.toThrow(/hand-off failed/);
   });
+
+  it("lets Paperclip handle an update the receiver declines (MER-2063 phase 3)", async () => {
+    const fetchImpl = vi.fn(async () => new Response("", { status: 200, headers: { "x-paperclip-foreign-update": "declined" } }));
+    const { handleTelegramForeignUpdate } = createTelegramForeignUpdates(fakeDb(false), { env, fetchImpl });
+    expect(await handleTelegramForeignUpdate(event(reply(284)))).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
 });
