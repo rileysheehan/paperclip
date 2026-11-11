@@ -247,6 +247,7 @@ async function runReleaseDrain(
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId,
         wakeId: candidate.id,
+        agentId: candidate.agentId,
         reason: "Review recovery no longer applies: the reviewer is waiting on its own pending card",
         now: input.now,
       });
@@ -273,6 +274,7 @@ async function runReleaseDrain(
         await ports.transaction.cancelDeferredWake({
           companyId: run.companyId,
           wakeId: candidate.id,
+          agentId: candidate.agentId,
           reason: `Interaction outcome already applied: interaction ${replay.interactionId} was delivered to succeeded run ${replay.appliedByRunId}`,
           now: input.now,
         });
@@ -301,6 +303,7 @@ async function runReleaseDrain(
         await ports.transaction.cancelDeferredWake({
           companyId: run.companyId,
           wakeId: candidate.id,
+          agentId: candidate.agentId,
           reason: `Companion comment already delivered: comment ${replay.commentIds.join(", ")} from the resolving run of interaction ${replay.interactionId} was delivered to succeeded run ${replay.deliveredToRunId}`,
           now: input.now,
         });
