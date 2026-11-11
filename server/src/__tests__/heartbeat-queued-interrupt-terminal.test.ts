@@ -231,7 +231,7 @@ describeEmbeddedPostgres("periodic retry of a saved queued-comment interrupt", (
     claimedAt: row.claimedAt, finishedAt: row.finishedAt, idempotencyKey: row.idempotencyKey,
   });
 
-  it.each(["cancelled", "done"] as const)(
+  it.each(["cancelled"] as const)(
     "leaves a %s issue's interrupt queue intact and emits no receipt across scheduler cycles",
     async (status) => {
       const companyId = await seedCompany();
@@ -252,6 +252,28 @@ describeEmbeddedPostgres("periodic retry of a saved queued-comment interrupt", (
       expect(comment).toMatchObject({ authorAgentId: handoffAgentId, body: "Over to you", deletedAt: null });
     },
   );
+
+  // 2026.1110.0-beta.0 (upstream #19600 family) admits an INTERRUPTED queued comment on a done issue, so the retry
+  // sweep, which offers only what admission could accept, now delivers it: once, never a second receipt (MER-2263).
+  it("delivers a done issue's interrupt once, as admission now accepts it, and never offers it again", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent(companyId, "Owner");
+    const handoffAgentId = await seedAgent(companyId, "Previous owner");
+    const { queueId } = await seedInterruptQueue({ companyId, agentId, handoffAgentId, status: "done" });
+
+    await schedulerCycles(3);
+    await vi.waitFor(async () => {
+      expect((await interruptReceipts(queueId)).map((r) => r.status)).toEqual(["completed"]);
+    }, { timeout: 10_000 });
+    const queue = await queueRow(queueId);
+    expect(queue.status).not.toBe("deferred_issue_execution");
+    expect(queue.runId).toBeTruthy();
+    expect(mockAdapterExecute).toHaveBeenCalled();
+
+    await schedulerCycles(3);
+    expect(await interruptReceipts(queueId)).toHaveLength(1);
+    expect((await queueRow(queueId)).runId).toBe(queue.runId);
+  });
 
   it.each(["backlog", "reassigned"] as const)(
     "does not re-offer an interrupt the admission guard must refuse (%s)",
