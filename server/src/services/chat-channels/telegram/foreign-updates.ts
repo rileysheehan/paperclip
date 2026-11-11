@@ -79,6 +79,10 @@ export function createTelegramForeignUpdates(db: Db, options: TelegramForeignUpd
     // A failed hand-off fails the webhook so Telegram redelivers the update;
     // it is never processed as Paperclip work instead.
     if (!response.ok) throw new Error(`Foreign Telegram update hand-off failed (${response.status})`);
+    // The receiver may decline an update it does not own (a reply to an old
+    // bot message that is not one of its notices): Paperclip then handles it
+    // as an ordinary message, so nothing is lost at a cutover.
+    if (response.headers?.get?.("x-paperclip-foreign-update") === "declined") return false;
     return true;
   }
 
