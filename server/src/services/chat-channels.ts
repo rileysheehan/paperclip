@@ -21,6 +21,7 @@ import { createChatSdkMessageReceiver } from "./chat-channels/runtime/sdk-messag
 import { admitDiscordSdkMessage } from "./chat-channels/discord/messages.js";
 import { resolveInboundConversationBinding } from "./chat-channels/inbound/conversation-binding.js";
 import { agentChatBindingEnabled, agentChatBindingRequested, findAgentChatConversation, openAgentChatConversation } from "./chat-channels/inbound/agent-chat-binding.js";
+import { inboundVoiceCommentText, transcribeInboundVoice } from "./chat-channels/inbound/voice-transcription.js";
 import { githubResponseCommentService } from "./chat-github-response-comments.js";
 import { createSpekoChannelService, authorizeSpekoPublicVoiceTask, replaceSpekoChannelRuntime, SPEKO_CONVERSATION_IS_LINEAR } from "./chat-channels/speko/runtime.js";
 import { prepareDiscordRuntimeCommand } from "./chat-channels/discord/runtime-commands.js";
@@ -1506,6 +1507,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     // new-message handler. The trigger is policy metadata, not provider event
     // identity, so it must not defeat durable deduplication.
     const { githubAutomatic, githubIssue, githubManual, providerEventId, surfaceKind, addressed, eventKind, endpointRuntime, nativeInboundAttachments, unavailableTeamsReferences, providerSentAt, providerUrl, normalized, redactedDestinationNormalized } = await prepareInboundEnvelope({ endpoint, thread, message, trigger, receiptReactionSupported, recoveredProviderUrl, runtimeContext, providerUpdateId, admittedDeliveryId, suppressSetupDestinationActivation, slackSlashControl });
+    // A Telegram voice note becomes words before it becomes a comment, outside
+    // any lock (MER-2063 phase 3): opt-in via PAPERCLIP_CHAT_TRANSCRIBE_COMMAND.
+    const voiceResult = await transcribeInboundVoice({
+      provider: endpoint.provider,
+      text: message.text,
+      attachments: nativeInboundAttachments as unknown as Parameters<typeof transcribeInboundVoice>[0]["attachments"],
+    });
+    const voiceCommentText = voiceResult ? inboundVoiceCommentText(voiceResult) : null;
     const reorderWindow = INGRESS_REORDER_WINDOW_MS[endpoint.provider];
     const scheduledAt =
       ingressOnly && reorderWindow
@@ -2491,6 +2500,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         const body =
           githubInboundCommentText({ manual: githubManual, repository: resource.providerResourceId, thread: thread.id, sender: { id: principalResolution.principal.externalId, login: principalResolution.principal.handle }, message: message.text }) ||
+          voiceCommentText ||
           (message.attachments.length > 0
             ? taskEndpoint.provider === "microsoft-teams" &&
               !thread.isDM &&
