@@ -1787,10 +1787,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         const target = await findAgentChatConversation(db, {
           companyId: endpoint.companyId, agentId: endpoint.assignedAgentId, userId: agentChatUserId,
         });
-        if (existingConversation && existingConversation.issueId !== target?.id) {
+        if (existingConversation?.issueId !== target?.id) {
           // The thread's newest binding is not the Agent Chat (a task row left
-          // from per-task mode): continue the Agent Chat's own live binding on
-          // this thread if there is one, so /stop and /status still find it.
+          // from per-task mode, live or already finished, which the resolver
+          // then reports as no binding at all): continue the Agent Chat's own
+          // live binding on this thread if there is one, so /stop and /status
+          // still find it (Vasco's MER-2292 re-check).
           const live = target
             ? await db
                 .select()
