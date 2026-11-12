@@ -572,6 +572,11 @@ export async function execute(
   if (envWakeReason) env.PAPERCLIP_WAKE_REASON = envWakeReason;
   const envCommentId = cfgString(ctxContext.commentId) || cfgString(ctxContext.wakeCommentId) || cfgString(ctx.config?.commentId);
   if (envCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = envCommentId;
+  // A native Agent Chat turn (web or a chat bound to it) carries the person's own
+  // messages, not a board brief; memory providers label it by this (MER-2063).
+  // Never inherited from config or the parent environment.
+  delete env.PAPERCLIP_CONVERSATION_TURN;
+  if (ctxContext.conversationMode === true) env.PAPERCLIP_CONVERSATION_TURN = "1";
 
   // ── Resolve working directory ──────────────────────────────────────────
   const workspace = ctx.context?.paperclipWorkspace;
