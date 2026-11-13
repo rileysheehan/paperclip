@@ -20509,7 +20509,7 @@ export function issueRoutes(
         const [noticeRun] = await db.select({
           id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
           issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
-          contextSnapshot: heartbeatRuns.contextSnapshot,
+          contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson,
         }).from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, noticeActor.runId), eq(heartbeatRuns.companyId, issue.companyId),
         )).limit(1);
@@ -20519,9 +20519,17 @@ export function issueRoutes(
           throw forbidden("A conversation notice must come from a turn of this conversation",
             { code: "conversation_notice_not_allowed" });
         }
-        if (noticeRun.status !== "succeeded") {
-          // Ordering: the notice follows the answer, never races ahead of it. The caller retries.
+        // Ordering (MER-2350): `succeeded` is committed before the final answer is found and materialized, so the
+        // notice waits for the run's recorded presentation decision, which completion writes after the answer.
+        const answerDecision = noticeRun.status === "succeeded" && noticeRun.resultJson
+          && typeof noticeRun.resultJson === "object"
+          ? (noticeRun.resultJson as Record<string, any>).presentationDecision : null;
+        if (!answerDecision || typeof answerDecision !== "object") {
           throw conflict("This turn's answer has not been delivered yet", { code: "conversation_notice_before_answer" });
+        }
+        if (typeof answerDecision.commentId !== "string") {
+          throw unprocessable("This turn presented no answer for a notice to follow",
+            { code: "conversation_notice_without_answer" });
         }
         const noticeActorInfo = noticeActor;
         const noticePublications: ActivityPublication[] = [];
@@ -20537,7 +20545,9 @@ export function issueRoutes(
           if (existing) return null;
           const saved = await svc.addComment(issue.id, req.body.body,
             { agentId: noticeActorInfo.agentId ?? undefined, runId: noticeRun.id },
+            // A system notice never becomes a turn's selected answer (findHeartbeatRunCompletionComment).
             { authorType: "agent", authorizationReason: CHAT_RUN_NOTICE_AUTHORIZATION_REASON,
+              presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
               sourceTrust: await sourceTrustForActorWrite(issue, noticeActorInfo) }, tx);
           await logActivity(tx as unknown as Db, {
             companyId: issue.companyId, actorType: noticeActorInfo.actorType, actorId: noticeActorInfo.actorId,
