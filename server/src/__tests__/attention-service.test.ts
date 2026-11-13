@@ -1091,6 +1091,44 @@ describeEmbeddedPostgres("attention service", () => {
     expect(feed.items.filter((item) => item.sourceKind === "failed_run")).toEqual([]);
   });
 
+  it("drops failed-run attention once its issue is done or cancelled, and keeps it while the issue is open", async () => {
+    const { companyId, workerId } = await seedCompany("ATN");
+    const runs: Record<string, string> = {};
+    for (const status of ["done", "cancelled", "blocked", "in_progress"] as const) {
+      const issueId = await insertIssue({ companyId, identifier: `ATN-${status}`, title: `Task ${status}`, status });
+      const runId = randomUUID();
+      runs[status] = runId;
+      const failedAt = new Date("2026-07-09T12:00:00.000Z");
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId: workerId,
+        invocationSource: "automation",
+        status: "failed",
+        error: "adapter failed",
+        contextSnapshot: { issueId },
+        createdAt: failedAt,
+        updatedAt: failedAt,
+        finishedAt: failedAt,
+      });
+      await db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId,
+        agentId: workerId,
+        seq: 1,
+        eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+        createdAt: new Date("2026-07-09T12:00:01.000Z"),
+      });
+    }
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
+      .toEqual([runs.blocked, runs.in_progress].sort());
+    expect(feed.countsBySourceKind.failed_run).toBe(2);
+  });
+
   it("hides a failed run only after a newer run of the same agent on the same issue or task", async () => {
     const { companyId, workerId, reviewerId } = await seedCompany("ATK");
     const taskIssueId = await insertIssue({ companyId, identifier: "ATK-1", title: "Task-keyed", status: "in_progress" });
