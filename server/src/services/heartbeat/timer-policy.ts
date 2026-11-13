@@ -4,6 +4,7 @@ import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "dr
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { nonIdleSlackIssueCondition } from "../slack-conversation-state.js";
+import { DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS } from "./conversation-lane.js";
 
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
@@ -31,7 +32,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
     "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer"]) {
     if (heartbeat[key] !== undefined && typeof heartbeat[key] !== "boolean") return false;
   }
-  for (const key of ["intervalSec", "maxConcurrentRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
+  for (const key of ["intervalSec", "maxConcurrentRuns", "maxConcurrentConversationRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
     "maxDailyCostCents", "dailyCostCentsLimit", "dailySpendCentsLimit", "dailyBudgetCents"]) {
     const v = heartbeat[key];
     if (v !== undefined && v !== null && v !== "" && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) return false;
@@ -50,6 +51,10 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     maxConcurrentRuns: agent.adapterType === "paperclip_runner" &&
       ["openai_dot", "grok_bot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
       ? 1 : normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
+    // MER-2063: a person's chat turn has its own lane (conversation-lane.ts); 0 puts it back in the shared pool.
+    maxConcurrentConversationRuns:
+      normalizeOptionalNonNegativeInteger(heartbeat.maxConcurrentConversationRuns) ??
+      DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS,
     skipTimerWhenNoActionableWork: asBoolean(
       heartbeat.skipTimerWhenNoActionableWork ??
         heartbeat.requireActionableTimerWork ??

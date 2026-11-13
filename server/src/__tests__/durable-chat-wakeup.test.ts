@@ -124,7 +124,9 @@ describe("durable inbound chat scheduler receipts", () => {
       status: "running",
       adapterType: "process",
       adapterConfig: {},
-      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      // The busy fixture slot must hold the chat wake in the queue; turn off the
+      // conversation lane (MER-2063) so these receipt paths still see a real queue wait.
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, maxConcurrentConversationRuns: 0 } },
     });
     await db.insert(heartbeatRuns).values({
       id: activeRunId,

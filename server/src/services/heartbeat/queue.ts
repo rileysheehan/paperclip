@@ -4,6 +4,7 @@ import { isProcessRunAdmissionClosed } from "./run-admission.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import { allocateRunLanes, hasFreeRunSlot, isConversationLaneRun, returnRunSlot, takeRunSlot } from "./conversation-lane.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
@@ -552,6 +553,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       >();
     }
     return issuesSvc.listDependencyReadiness(companyId, issueIds);
+  }
+
+  /** Running runs of an agent split by lane (MER-2063): conversation turns vs everything else. */
+  async function countRunningRunsByLane(agentId: string) {
+    const running = await db
+      .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
+    const issueIds = [
+      ...new Set(
+        running
+          .map((run) => readNonEmptyString(parseObject(run.contextSnapshot).issueId))
+          .filter((issueId): issueId is string => Boolean(issueId)),
+      ),
+    ];
+    const rows = issueIds.length > 0
+      ? await db
+        .select({
+          id: issues.id,
+          conversationAgentId: issues.conversationAgentId,
+          conversationUserId: issues.conversationUserId,
+        })
+        .from(issues)
+        .where(inArray(issues.id, issueIds))
+      : [];
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    let conversation = 0;
+    for (const run of running) {
+      const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+      if (isConversationLaneRun(run.contextSnapshot, issueId ? byId.get(issueId) : null)) conversation += 1;
+    }
+    return { conversation, other: running.length - conversation };
   }
 
   async function countRunningRunsForAgent(agentId: string) {
@@ -2210,12 +2243,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return [];
       }
       const policy = parseHeartbeatPolicy(agent);
-      const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(
-        0,
-        policy.maxConcurrentRuns - runningCount,
-      );
-      if (availableSlots <= 0) return [];
+      const runningByLane = await countRunningRunsByLane(agentId);
+      const lanes = allocateRunLanes({
+        maxConcurrentRuns: policy.maxConcurrentRuns,
+        maxConcurrentConversationRuns: policy.maxConcurrentConversationRuns,
+        runningConversation: runningByLane.conversation,
+        runningOther: runningByLane.other,
+      });
+      if (!hasFreeRunSlot(lanes)) return [];
 
       const queuedRuns = await db
         .select()
@@ -2249,6 +2284,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           id: issues.id,
           status: issues.status,
           priority: issues.priority,
+          conversationAgentId: issues.conversationAgentId,
+          conversationUserId: issues.conversationUserId,
         })
         .from(issues)
         .where(
@@ -2306,11 +2343,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       for (const queuedRun of prioritizedRuns) {
-        if (claimedRuns.length >= availableSlots) break;
+        if (!hasFreeRunSlot(lanes)) break;
+        const queuedIssueId = readNonEmptyString(parseObject(queuedRun.contextSnapshot).issueId);
+        const lane = takeRunSlot(
+          lanes,
+          isConversationLaneRun(queuedRun.contextSnapshot, queuedIssueId ? issueById.get(queuedIssueId) : null),
+        );
+        if (!lane) continue; // board work while only the conversation lane is free
         let claimed: typeof heartbeatRuns.$inferSelect | null;
         try {
           claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations);
         } catch (err) {
+          returnRunSlot(lanes, lane);
           if (isPermanentClaimRejection(err)) {
             rejectedClaims.push({ run: queuedRun, err });
             continue;
@@ -2323,6 +2367,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         if (claimed) claimedRuns.push(claimed);
+        else returnRunSlot(lanes, lane);
       }
       if (claimedRuns.length === 0) return [];
 
