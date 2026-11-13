@@ -4,7 +4,16 @@ import { isProcessRunAdmissionClosed } from "./run-admission.js";
 import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
-import { allocateRunLanes, hasFreeRunSlot, isConversationLaneRun, returnRunSlot, takeRunSlot } from "./conversation-lane.js";
+import {
+  allocateRunLanes,
+  hasFreeRunSlot,
+  isConversationLaneRun,
+  returnRunSlot,
+  takeRunSlot,
+  wakeCommentIdsOf,
+  type RunLanes,
+  type WakeCommentAuthor,
+} from "./conversation-lane.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
@@ -555,8 +564,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return issuesSvc.listDependencyReadiness(companyId, issueIds);
   }
 
-  /** Running runs of an agent split by lane (MER-2063): conversation turns vs everything else. */
-  async function countRunningRunsByLane(agentId: string) {
+  /** Authors of wake comments, read from the comment rows themselves (MER-2063 conversation lane). */
+  async function loadWakeCommentAuthors(companyId: string, contexts: unknown[]) {
+    const ids = [...new Set(contexts.flatMap((context) => wakeCommentIdsOf(context)))];
+    const rows = ids.length > 0
+      ? await db
+        .select({
+          id: issueComments.id,
+          issueId: issueComments.issueId,
+          authorUserId: issueComments.authorUserId,
+          authorAgentId: issueComments.authorAgentId,
+        })
+        .from(issueComments)
+        .where(and(eq(issueComments.companyId, companyId), inArray(issueComments.id, ids)))
+      : [];
+    return new Map<string, WakeCommentAuthor>(rows.map((row) => [row.id, row]));
+  }
+
+  /** Running runs of an agent split by lane (MER-2063): a person's turns vs everything else. */
+  async function countRunningRunsByLane(agentId: string, companyId: string) {
     const running = await db
       .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns)
@@ -576,13 +602,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           conversationUserId: issues.conversationUserId,
         })
         .from(issues)
-        .where(inArray(issues.id, issueIds))
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
       : [];
     const byId = new Map(rows.map((row) => [row.id, row]));
+    const authors = await loadWakeCommentAuthors(companyId, running.map((run) => run.contextSnapshot));
     let conversation = 0;
     for (const run of running) {
       const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
-      if (isConversationLaneRun(run.contextSnapshot, issueId ? byId.get(issueId) : null)) conversation += 1;
+      if (isConversationLaneRun(run.contextSnapshot, issueId ? byId.get(issueId) : null, authors)) conversation += 1;
     }
     return { conversation, other: running.length - conversation };
   }
@@ -2243,13 +2270,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return [];
       }
       const policy = parseHeartbeatPolicy(agent);
-      const runningByLane = await countRunningRunsByLane(agentId);
-      const lanes = allocateRunLanes({
-        maxConcurrentRuns: policy.maxConcurrentRuns,
-        maxConcurrentConversationRuns: policy.maxConcurrentConversationRuns,
-        runningConversation: runningByLane.conversation,
-        runningOther: runningByLane.other,
-      });
+      // MER-2063: with no conversation lane this is the old single pool, counted the old way.
+      const conversationLane = policy.maxConcurrentConversationRuns > 0;
+      let lanes: RunLanes;
+      if (conversationLane) {
+        const runningByLane = await countRunningRunsByLane(agentId, agent.companyId);
+        lanes = allocateRunLanes({
+          maxConcurrentRuns: policy.maxConcurrentRuns,
+          maxConcurrentConversationRuns: policy.maxConcurrentConversationRuns,
+          runningConversation: runningByLane.conversation,
+          runningOther: runningByLane.other,
+        });
+      } else {
+        lanes = { conversationFree: 0, generalFree: Math.max(0, policy.maxConcurrentRuns - await countRunningRunsForAgent(agentId)) };
+      }
       if (!hasFreeRunSlot(lanes)) return [];
 
       const queuedRuns = await db
@@ -2341,13 +2375,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return left.createdAt.getTime() - right.createdAt.getTime();
       });
 
+      const queuedAuthors = conversationLane
+        ? await loadWakeCommentAuthors(agent.companyId, prioritizedRuns.map((run) => run.contextSnapshot))
+        : new Map<string, WakeCommentAuthor>();
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       for (const queuedRun of prioritizedRuns) {
         if (!hasFreeRunSlot(lanes)) break;
         const queuedIssueId = readNonEmptyString(parseObject(queuedRun.contextSnapshot).issueId);
         const lane = takeRunSlot(
           lanes,
-          isConversationLaneRun(queuedRun.contextSnapshot, queuedIssueId ? issueById.get(queuedIssueId) : null),
+          conversationLane &&
+            isConversationLaneRun(queuedRun.contextSnapshot, queuedIssueId ? issueById.get(queuedIssueId) : null, queuedAuthors),
         );
         if (!lane) continue; // board work while only the conversation lane is free
         let claimed: typeof heartbeatRuns.$inferSelect | null;
