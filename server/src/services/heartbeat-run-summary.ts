@@ -190,6 +190,9 @@ export const LEGACY_WITHHELD_RUN_COMMENT =
 export const RUN_PRESENTATION_RESOLVER_VERSION = "2";
 export const CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON =
   "allow_chat_run_presentation";
+/** A conversation turn's one post-answer notice (e.g. a runtime's learning summary), added after its answer was
+ * delivered. Published like the answer, to the chat the turn came from only. */
+export const CHAT_RUN_NOTICE_AUTHORIZATION_REASON = "allow_chat_run_notice";
 
 export type RunPresentationCommentAction = "reuse" | "create" | "none";
 export type { RunPresentationDecision } from "@paperclipai/shared";

@@ -1347,6 +1347,8 @@ export const addIssueCommentSchema = z.object({
    * `/name` (parseLeadingUserCommand). Only "swarm" (Google Antigravity) exists.
    */
   nativeCommand: z.literal("swarm").optional(),
+  /** A conversation turn's one post-answer notice, from the run that answered (MER-2063). */
+  conversationNotice: z.literal(true).optional(),
 });
 
 export type AddIssueComment = z.infer<typeof addIssueCommentSchema>;
