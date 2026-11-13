@@ -11,7 +11,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -60,6 +60,7 @@ import {
 import { classifyIssueGraphLiveness } from "../services/recovery/issue-graph-liveness.js";
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "../services/native-runtime/status-arbiter.js";
 import { runningProcesses } from "../adapters/index.js";
+import { findHeartbeatRunCompletionComment } from "../services/heartbeat-run-summary.js";
 import {
   buildPaperclipTaskMarkdown,
   buildPaperclipWakePayload,
@@ -331,7 +332,7 @@ import {
         ),
       ).rejects.toThrow(/different content/);
     });
-    it("lets the answering turn add one post-answer notice, published only to the chat it came from (MER-2063)", async () => {
+    it("lets the answering turn add one post-answer notice that follows and inherits its answer (MER-2063, MER-2350)", async () => {
       const agentApp = (runId: string, agent = agentId) => {
         const app = express();
         app.use(express.json());
@@ -353,61 +354,106 @@ import {
         provider: "telegram", publicId: randomUUID(), assignedAgentId: agentId, status: "active" }).returning();
       const [chat] = await db.insert(chatConversations).values({ companyId, endpointId: endpoint.id, issueId: issue.id,
         externalConversationId: "dm-fixture", externalLabel: "Fixture DM", isDirectMessage: true }).returning();
-      const fromChat = await issueService(db).addComment(issue.id, "check one two", { userId: "local-board" });
-      await db.insert(chatMessageLinks).values({ companyId, endpointId: endpoint.id, conversationId: chat.id,
-        commentId: fromChat.id, providerMessageId: "6569064398:2077", direction: "inbound" });
+      const inbound = async (issueId: string, body: string, providerId: string) => {
+        const c = await issueService(db).addComment(issueId, body, { userId: "local-board" });
+        await db.insert(chatMessageLinks).values({ companyId, endpointId: endpoint.id, conversationId: chat.id,
+          commentId: c.id, providerMessageId: providerId, direction: "inbound" });
+        return c;
+      };
       const turn = async (issueId: string, commentId: string, extra = {}) => {
         const run = await runFor(issueId, commentId, extra);
-        await prepareConversationTurn(db, run);                         // as a real turn: session generation set
+        await prepareConversationTurn(db, run);
         return run;
       };
-      const chatRun = await turn(issue.id, fromChat.id, { source: "chat:telegram", endpointId: endpoint.id });
+      // What completion does, in order: status succeeded, THEN the answer comment, THEN the recorded decision.
+      const succeed = (runId: string) => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runId));
+      const answer = async (issueId: string, runId: string, reason: string, body = "Actual final answer") => {
+        const [row] = await db.insert(issueComments).values({ companyId, issueId, authorAgentId: agentId,
+          authorType: "agent", createdByRunId: runId, body,
+          metadata: { version: 1, authorizationReason: reason } }).returning();
+        await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { commentAction: "create",
+          commentId: row.id, chosenSource: "final_agent_message", reasonCodes: [] } } }).where(eq(heartbeatRuns.id, runId));
+        return row;
+      };
+      const pubsFor = (commentId: string) => db.select().from(chatPublications)
+        .where(eq(chatPublications.commentId, commentId));
       const notice = { body: "💾 Memory updated: one fact saved", conversationNotice: true };
       const path = `/api/issues/${issue.id}/comments`;
 
-      // Ordering: refused until the turn's answer was delivered (the run succeeded).
-      const early = await request(agentApp(chatRun.id)).post(path).send(notice);
-      expect([early.status, early.body.details?.code]).toEqual([409, "conversation_notice_before_answer"]);
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
-        .where(eq(heartbeatRuns.id, chatRun.id));
+      // 1. Telegram turn. Running, then succeeded-before-answer (Vasco's window): both refused, retryable.
+      const fromChat = await inbound(issue.id, "check one two", "6569064398:2077");
+      const chatRun = await turn(issue.id, fromChat.id, { source: "chat:telegram", endpointId: endpoint.id });
+      for (const step of ["running", "succeeded"]) {
+        if (step === "succeeded") await succeed(chatRun.id);
+        const early = await request(agentApp(chatRun.id)).post(path).send(notice);
+        expect([step, early.status, early.body.details?.code]).toEqual([step, 409, "conversation_notice_before_answer"]);
+      }
+      expect(await db.select().from(issueComments).where(eq(issueComments.createdByRunId, chatRun.id))).toHaveLength(0);
+      const chatAnswer = await answer(issue.id, chatRun.id, "allow_chat_run_presentation");
 
-      // Text only; another agent or a run of another task may not add one.
+      // Guards.
       const fields = await request(agentApp(chatRun.id)).post(path).send({ ...notice, reopen: true });
       expect([fields.status, fields.body.details?.code]).toEqual([422, "conversation_notice_fields"]);
-      const stranger = await request(agentApp(chatRun.id, randomUUID())).post(path).send(notice);
-      expect(stranger.status).toBe(403);
+      expect((await request(agentApp(chatRun.id, randomUUID())).post(path).send(notice)).status).toBe(403);
       const other = await create();
       const otherRun = await turn(other.id, fromChat.id);
-      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, otherRun.id));
+      await succeed(otherRun.id);
       const crossed = await request(agentApp(otherRun.id)).post(path).send(notice);
       expect([crossed.status, crossed.body.details?.code]).toEqual([403, "conversation_notice_not_allowed"]);
 
-      // The Telegram turn's notice: in the conversation, and published to that chat.
+      // The notice follows the answer, is a system notice, and is published where the answer was.
       const added = await request(agentApp(chatRun.id)).post(path).send(notice);
       expect(added.status).toBe(201);
       expect(added.body).toMatchObject({ authorAgentId: agentId, createdByRunId: chatRun.id,
+        presentation: expect.objectContaining({ kind: "system_notice" }),
         metadata: expect.objectContaining({ authorizationReason: "allow_chat_run_notice" }) });
-      const pubs = await db.select().from(chatPublications).where(eq(chatPublications.commentId, added.body.id));
-      expect(pubs.map((p) => [p.endpointId, p.conversationId])).toEqual([[endpoint.id, chat.id]]);
-
-      // Once per turn.
+      expect(new Date(added.body.createdAt).getTime()).toBeGreaterThanOrEqual(new Date(chatAnswer.createdAt).getTime());
+      expect((await pubsFor(added.body.id)).map((p) => [p.endpointId, p.conversationId])).toEqual([[endpoint.id, chat.id]]);
       const again = await request(agentApp(chatRun.id)).post(path).send(notice);
       expect([again.status, again.body.details?.code]).toEqual([409, "conversation_notice_exists"]);
 
-      // A web turn's notice stays in the conversation and is published nowhere.
+      // The notice never becomes the turn's selected answer.
+      const runComments = await db.select({ id: issueComments.id, presentation: issueComments.presentation })
+        .from(issueComments).where(eq(issueComments.createdByRunId, chatRun.id))
+        .orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+      expect(findHeartbeatRunCompletionComment(runComments, null)?.id).toBe(chatAnswer.id);
+
+      // 2. A withheld answer (governed response waiting: the answer stayed internal) withholds the notice too.
+      const governedMsg = await inbound(issue.id, "please review", "6569064398:2090");
+      const governedRun = await turn(issue.id, governedMsg.id, { source: "chat:telegram", endpointId: endpoint.id });
+      await succeed(governedRun.id);
+      await answer(issue.id, governedRun.id, "internal_agent_write", "Waiting on review");
+      const governed = await request(agentApp(governedRun.id)).post(path).send(notice);
+      expect(governed.status).toBe(201);
+      expect(await pubsFor(governed.body.id)).toHaveLength(0);
+
+      // 3. A web turn: in the conversation, published nowhere, and its real answer stays the selected one.
       const fromWeb = await issueService(db).addComment(issue.id, "from the web", { userId: "local-board" });
       const webRun = await turn(issue.id, fromWeb.id);
-      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, webRun.id));
+      await succeed(webRun.id);
+      const webAnswer = await answer(issue.id, webRun.id, "allow_scoped_agent_write");
       const web = await request(agentApp(webRun.id)).post(path).send(notice);
       expect(web.status).toBe(201);
-      expect(await db.select().from(chatPublications).where(eq(chatPublications.commentId, web.body.id)))
-        .toHaveLength(0);
+      expect(await pubsFor(web.body.id)).toHaveLength(0);
+      const webComments = await db.select({ id: issueComments.id, presentation: issueComments.presentation })
+        .from(issueComments).where(eq(issueComments.createdByRunId, webRun.id))
+        .orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+      expect(findHeartbeatRunCompletionComment(webComments, null)?.id).toBe(webAnswer.id);
+
+      // 4. A turn that presented no answer gets no notice.
+      const silentMsg = await issueService(db).addComment(issue.id, "quiet", { userId: "local-board" });
+      const silentRun = await turn(issue.id, silentMsg.id);
+      await succeed(silentRun.id);
+      await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { commentAction: "none",
+        commentId: null, reasonCodes: [] } } }).where(eq(heartbeatRuns.id, silentRun.id));
+      const silent = await request(agentApp(silentRun.id)).post(path).send(notice);
+      expect([silent.status, silent.body.details?.code]).toEqual([422, "conversation_notice_without_answer"]);
 
       // An ordinary comment from the Telegram turn after its answer is still not published (unchanged rule).
       const plain = await request(agentApp(chatRun.id)).post(path).send({ body: "internal note" });
       expect(plain.status).toBe(201);
-      expect(await db.select().from(chatPublications).where(eq(chatPublications.commentId, plain.body.id)))
-        .toHaveLength(0);
+      expect(await pubsFor(plain.body.id)).toHaveLength(0);
     });
     it("resets only this task, keeps history, and fences stale replies and retries", async () => {
       const issue = await create();

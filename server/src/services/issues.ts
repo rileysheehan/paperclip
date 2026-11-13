@@ -1814,6 +1814,21 @@ function withAgentCommentAuthorizationMetadata(
  * Only comments produced through an explicit agent write surface are authored
  * for the external conversation and therefore eligible for auto-publication.
  */
+/** The run's recorded final answer (its presentation decision's comment) is an authorized chat presentation. */
+export async function runAnswerIsChatPresentation(dbOrTx: any, companyId: string, issueId: string, runId: string) {
+  const [run] = await dbOrTx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
+  const decision = run?.resultJson && typeof run.resultJson === "object"
+    ? (run.resultJson as Record<string, any>).presentationDecision : null;
+  const answerId = decision && typeof decision.commentId === "string" ? decision.commentId : null;
+  if (!answerId) return false;
+  const [answer] = await dbOrTx.select({ metadata: issueComments.metadata }).from(issueComments).where(and(
+    eq(issueComments.id, answerId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    eq(issueComments.createdByRunId, runId), isNull(issueComments.deletedAt),
+  )).limit(1);
+  return answer?.metadata?.authorizationReason === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON;
+}
+
 export function isExplicitExternalAgentComment(
   metadata: IssueCommentMetadata | null | undefined,
 ): boolean {
@@ -15285,9 +15300,7 @@ export function issueService(db: Db) {
               )).length > 0,
           ) &&
           metadata?.authorizationReason !==
-            CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON &&
-          // The route admits a notice only after this run's answer was delivered (MER-2063).
-          metadata?.authorizationReason !== CHAT_RUN_NOTICE_AUTHORIZATION_REASON;
+            CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON;
         const interactionOwnsProviderReply = createdByRunId
           ? await hasChatRunOwnedProviderInteraction(dbOrTx, {
               companyId: issue.companyId,
@@ -15295,8 +15308,14 @@ export function issueService(db: Db) {
               runId: createdByRunId,
             })
           : false;
+        // A post-answer notice inherits the recorded answer's publication authority.
+        const isRunNotice = metadata?.authorizationReason === CHAT_RUN_NOTICE_AUTHORIZATION_REASON;
         let bindings: ChatPublicationBinding[] = [];
-        if (!interactionOwnsProviderReply) {
+        if (isRunNotice) {
+          if (createdByRunId && await runAnswerIsChatPresentation(dbOrTx, issue.companyId, issueId, createdByRunId)) {
+            bindings = await resolveChatOriginPublicationBindings(dbOrTx, issue.companyId, issueId, createdByRunId);
+          }
+        } else if (!interactionOwnsProviderReply) {
           if (!chatFinalOwnsProviderReply) {
             bindings = await resolveChatOriginPublicationBindings(
               dbOrTx,
