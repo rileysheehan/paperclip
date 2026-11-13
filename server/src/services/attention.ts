@@ -2466,6 +2466,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
         const issue = issueId ? failedIssueMap.get(issueId) ?? null : null;
         if (issueId && !issue) continue;
+        // A failure on work that has since been finished or cancelled asks nobody for anything: the issue's own
+        // close is its resolution, and no newer run of that agent need ever follow (MER-2301).
+        if (issue && (issue.status === "done" || issue.status === "cancelled")) continue;
         const dedupKey = `run:${run.id}`;
         add(createItem({
           companyId,
