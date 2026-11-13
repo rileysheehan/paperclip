@@ -249,6 +249,7 @@ import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-reco
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import {
+  CHAT_RUN_NOTICE_AUTHORIZATION_REASON,
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   isExternalChatPresentationContext,
   LEGACY_WITHHELD_RUN_COMMENT,
@@ -14365,7 +14366,9 @@ export function issueService(db: Db) {
               )).length > 0,
           ) &&
           metadata?.authorizationReason !==
-            CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON;
+            CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON &&
+          // The route admits a notice only after this run's answer was delivered (MER-2063).
+          metadata?.authorizationReason !== CHAT_RUN_NOTICE_AUTHORIZATION_REASON;
         const interactionOwnsProviderReply = createdByRunId
           ? await hasChatRunOwnedProviderInteraction(dbOrTx, {
               companyId: issue.companyId,

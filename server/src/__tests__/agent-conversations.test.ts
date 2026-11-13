@@ -19,6 +19,10 @@ import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
+  chatConversations,
+  chatEndpoints,
+  chatMessageLinks,
+  chatPublications,
   companyMemberships,
   companies,
   createDb,
@@ -28,6 +32,8 @@ import {
   issueThreadInteractions,
   issueRecoveryActions,
   issues,
+  toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import {
   recoveryPostgresSupport as support,
@@ -324,6 +330,84 @@ import {
           { clientRequestId },
         ),
       ).rejects.toThrow(/different content/);
+    });
+    it("lets the answering turn add one post-answer notice, published only to the chat it came from (MER-2063)", async () => {
+      const agentApp = (runId: string, agent = agentId) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          req.actor = { type: "agent", agentId: agent, companyId, source: "agent_jwt", runId } as never;
+          next();
+        });
+        app.use("/api", issueRoutes(db, { wakeup: async () => null } as never));
+        app.use(errorHandler);
+        return app;
+      };
+      const issue = await create();
+      const [application] = await db.insert(toolApplications).values({ companyId, name: "Fixture chat",
+        type: "mcp_http" }).returning();
+      const [connection] = await db.insert(toolConnections).values({ companyId, applicationId: application.id,
+        name: "Fixture chat connection", uid: randomUUID(), transport: "mcp_remote", authKind: "none", enabled: true,
+        status: "active" }).returning();
+      const [endpoint] = await db.insert(chatEndpoints).values({ companyId, connectionId: connection.id,
+        provider: "telegram", publicId: randomUUID(), assignedAgentId: agentId, status: "active" }).returning();
+      const [chat] = await db.insert(chatConversations).values({ companyId, endpointId: endpoint.id, issueId: issue.id,
+        externalConversationId: "dm-fixture", externalLabel: "Fixture DM", isDirectMessage: true }).returning();
+      const fromChat = await issueService(db).addComment(issue.id, "check one two", { userId: "local-board" });
+      await db.insert(chatMessageLinks).values({ companyId, endpointId: endpoint.id, conversationId: chat.id,
+        commentId: fromChat.id, providerMessageId: "6569064398:2077", direction: "inbound" });
+      const turn = async (issueId: string, commentId: string, extra = {}) => {
+        const run = await runFor(issueId, commentId, extra);
+        await prepareConversationTurn(db, run);                         // as a real turn: session generation set
+        return run;
+      };
+      const chatRun = await turn(issue.id, fromChat.id, { source: "chat:telegram", endpointId: endpoint.id });
+      const notice = { body: "💾 Memory updated: one fact saved", conversationNotice: true };
+      const path = `/api/issues/${issue.id}/comments`;
+
+      // Ordering: refused until the turn's answer was delivered (the run succeeded).
+      const early = await request(agentApp(chatRun.id)).post(path).send(notice);
+      expect([early.status, early.body.details?.code]).toEqual([409, "conversation_notice_before_answer"]);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, chatRun.id));
+
+      // Text only; another agent or a run of another task may not add one.
+      const fields = await request(agentApp(chatRun.id)).post(path).send({ ...notice, reopen: true });
+      expect([fields.status, fields.body.details?.code]).toEqual([422, "conversation_notice_fields"]);
+      const stranger = await request(agentApp(chatRun.id, randomUUID())).post(path).send(notice);
+      expect(stranger.status).toBe(403);
+      const other = await create();
+      const otherRun = await turn(other.id, fromChat.id);
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, otherRun.id));
+      const crossed = await request(agentApp(otherRun.id)).post(path).send(notice);
+      expect([crossed.status, crossed.body.details?.code]).toEqual([403, "conversation_notice_not_allowed"]);
+
+      // The Telegram turn's notice: in the conversation, and published to that chat.
+      const added = await request(agentApp(chatRun.id)).post(path).send(notice);
+      expect(added.status).toBe(201);
+      expect(added.body).toMatchObject({ authorAgentId: agentId, createdByRunId: chatRun.id,
+        metadata: expect.objectContaining({ authorizationReason: "allow_chat_run_notice" }) });
+      const pubs = await db.select().from(chatPublications).where(eq(chatPublications.commentId, added.body.id));
+      expect(pubs.map((p) => [p.endpointId, p.conversationId])).toEqual([[endpoint.id, chat.id]]);
+
+      // Once per turn.
+      const again = await request(agentApp(chatRun.id)).post(path).send(notice);
+      expect([again.status, again.body.details?.code]).toEqual([409, "conversation_notice_exists"]);
+
+      // A web turn's notice stays in the conversation and is published nowhere.
+      const fromWeb = await issueService(db).addComment(issue.id, "from the web", { userId: "local-board" });
+      const webRun = await turn(issue.id, fromWeb.id);
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, webRun.id));
+      const web = await request(agentApp(webRun.id)).post(path).send(notice);
+      expect(web.status).toBe(201);
+      expect(await db.select().from(chatPublications).where(eq(chatPublications.commentId, web.body.id)))
+        .toHaveLength(0);
+
+      // An ordinary comment from the Telegram turn after its answer is still not published (unchanged rule).
+      const plain = await request(agentApp(chatRun.id)).post(path).send({ body: "internal note" });
+      expect(plain.status).toBe(201);
+      expect(await db.select().from(chatPublications).where(eq(chatPublications.commentId, plain.body.id)))
+        .toHaveLength(0);
     });
     it("resets only this task, keeps history, and fences stale replies and retries", async () => {
       const issue = await create();

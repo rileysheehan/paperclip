@@ -73,8 +73,10 @@ import { retryNativeWorkspaceExport } from "../services/native-runtime/native-wo
 import { deferredWakeJoinsFirstTurn, firstTurnTakesAllQueuedComments, runAcceptsFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { reconstructNativeWorkspace, unreconciledNativeExportPredicate } from "../services/native-runtime/native-workspace-reconstruction.js";
 import { reconstructWorkspaceSchema } from "@paperclipai/shared";
-import { hasQueuedInteractionResponse } from "../services/queued-interaction-response.js";
+import { queuedInteractionId, readQueuedInteractionResponse, hasQueuedInteractionResponse, type QueuedInteractionResponse } from "../services/queued-interaction-response.js";
 import { deliverConversationComments, heldConversationComments, isConversation } from "../services/agent-conversations.js";
+import { CHAT_RUN_NOTICE_AUTHORIZATION_REASON } from "../services/heartbeat-run-summary.js";
+import { boundRunIssueId } from "../services/run-task-binding.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
@@ -20481,6 +20483,75 @@ export function issueRoutes(
         await issueReferencesSvc.syncComment(comment.id);
         await deliverConversationComments(db, issue, heartbeat.wakeup);
         res.status(201).json(comment);
+        return;
+      }
+      // MER-2063: a conversation turn's post-answer notice (a runtime's "Memory updated" learning summary, which
+      // finishes after the answer). Only the run that answered may add it, once, after its answer was delivered.
+      // Paperclip shows it in the conversation and publishes it through the ordinary origin bindings: to the chat the
+      // turn came from, and nowhere for a web turn.
+      if (req.body.conversationNotice === true) {
+        const noticeActor = getActorInfo(req);
+        if (req.actor.type !== "agent" || !issue.conversationAgentId || !noticeActor.runId ||
+            noticeActor.agentId !== issue.conversationAgentId) {
+          throw forbidden("Only the conversation agent's own turn may add a conversation notice",
+            { code: "conversation_notice_not_allowed" });
+        }
+        if (req.body.attachmentIds?.length || req.body.reopen || req.body.resume || req.body.interrupt ||
+            req.body.presentation != null || req.body.metadata != null || req.body.onBehalfOfUserId != null ||
+            req.body.authorType != null || req.body.clientRequestId != null) {
+          throw unprocessable("A conversation notice is text only", { code: "conversation_notice_fields" });
+        }
+        if (req.body.body.length > 2000) {
+          throw unprocessable("A conversation notice is at most 2000 characters", { code: "conversation_notice_too_long" });
+        }
+        const noticeDecision = await assertAgentIssueCommentAllowed(req, res, issue);
+        if (!noticeDecision) return;
+        const [noticeRun] = await db.select({
+          id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
+          issueId: heartbeatRuns.issueId, nativeIssueId: heartbeatRuns.nativeIssueId,
+          contextSnapshot: heartbeatRuns.contextSnapshot,
+        }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, noticeActor.runId), eq(heartbeatRuns.companyId, issue.companyId),
+        )).limit(1);
+        const noticeContext = (noticeRun?.contextSnapshot ?? {}) as Record<string, unknown>;
+        if (!noticeRun || noticeRun.agentId !== noticeActor.agentId || noticeContext.conversationMode !== true ||
+            boundRunIssueId(noticeRun as Parameters<typeof boundRunIssueId>[0]) !== issue.id) {
+          throw forbidden("A conversation notice must come from a turn of this conversation",
+            { code: "conversation_notice_not_allowed" });
+        }
+        if (noticeRun.status !== "succeeded") {
+          // Ordering: the notice follows the answer, never races ahead of it. The caller retries.
+          throw conflict("This turn's answer has not been delivered yet", { code: "conversation_notice_before_answer" });
+        }
+        const noticeActorInfo = noticeActor;
+        const noticePublications: ActivityPublication[] = [];
+        const notice = await db.transaction(async (tx) => {
+          await tx.select({ id: issueRows.id }).from(issueRows).where(and(
+            eq(issueRows.id, issue.id), eq(issueRows.companyId, issue.companyId),
+          )).for("update");
+          const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+            eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+            eq(issueComments.createdByRunId, noticeRun.id),
+            sql`${issueComments.metadata}->>'authorizationReason' = ${CHAT_RUN_NOTICE_AUTHORIZATION_REASON}`,
+          )).limit(1);
+          if (existing) return null;
+          const saved = await svc.addComment(issue.id, req.body.body,
+            { agentId: noticeActorInfo.agentId ?? undefined, runId: noticeRun.id },
+            { authorType: "agent", authorizationReason: CHAT_RUN_NOTICE_AUTHORIZATION_REASON,
+              sourceTrust: await sourceTrustForActorWrite(issue, noticeActorInfo) }, tx);
+          await logActivity(tx as unknown as Db, {
+            companyId: issue.companyId, actorType: noticeActorInfo.actorType, actorId: noticeActorInfo.actorId,
+            agentId: noticeActorInfo.agentId, runId: noticeRun.id,
+            action: "issue.comment_added", entityType: "issue", entityId: issue.id,
+            details: { commentId: saved.id, identifier: issue.identifier, conversationNotice: true },
+          }, noticePublications);
+          return saved;
+        });
+        if (!notice) {
+          throw conflict("This turn already added its conversation notice", { code: "conversation_notice_exists" });
+        }
+        for (const publication of noticePublications) publishActivity(publication);
+        res.status(201).json(notice);
         return;
       }
       if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
