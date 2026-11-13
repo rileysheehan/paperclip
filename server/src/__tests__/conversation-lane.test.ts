@@ -23,7 +23,7 @@ describe("MER-2063 conversation run lane", () => {
 
   it("the 11-13 incident: two board runs hold both shared slots, and the Telegram turn still starts", () => {
     const lanes = allocateRunLanes({
-      maxConcurrentRuns: 2, maxConcurrentConversationRuns: DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS,
+      maxConcurrentRuns: 2, maxConcurrentConversationRuns: 1,
       runningConversation: 0, runningOther: 2,
     });
     expect(lanes).toEqual({ conversationFree: 1, generalFree: 0 });
@@ -52,7 +52,8 @@ describe("MER-2063 conversation run lane", () => {
       .toEqual({ conversationFree: 0, generalFree: 0 });
   });
 
-  it("a lane of 0 is the old single pool", () => {
+  it("the lane is opt-in: the default, 0, is the old single pool", () => {
+    expect(DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS).toBe(0);
     const lanes = allocateRunLanes({ maxConcurrentRuns: 2, maxConcurrentConversationRuns: 0, runningConversation: 0, runningOther: 2 });
     expect(lanes).toEqual({ conversationFree: 0, generalFree: 0 });
     expect(takeRunSlot(lanes, true)).toBeNull();

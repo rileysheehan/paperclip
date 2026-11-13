@@ -4,13 +4,14 @@
  * Before this, every run of an agent shared `maxConcurrentRuns`, so a Telegram or Agent Chat message waited behind
  * the agent's board work: on 2026-11-13 a reply sat "queued" for 7 minutes while two board/automation runs held both
  * slots, and only started because one was cancelled for an unrelated reassignment. A conversation turn now has
- * `maxConcurrentConversationRuns` slots of its own (default 1; 0 restores the old single pool). Board work never uses
- * the conversation lane; a conversation turn uses its lane first and then any free shared slot.
+ * `maxConcurrentConversationRuns` slots of its own. It is opt-in: the default 0 is the old single pool, so nothing
+ * changes until an agent sets it. Board work never uses the conversation lane; a conversation turn uses its lane
+ * first and then any free shared slot.
  */
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
 
-export const DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS = 1;
+export const DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS = 0;
 
 type ConversationIssue = { conversationAgentId?: string | null; conversationUserId?: string | null };
 

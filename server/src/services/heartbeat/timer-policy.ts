@@ -51,7 +51,7 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     maxConcurrentRuns: agent.adapterType === "paperclip_runner" &&
       ["openai_dot", "grok_bot", "muse"].includes(String(parseObject(agent.adapterConfig).provider))
       ? 1 : normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
-    // MER-2063: a person's chat turn has its own lane (conversation-lane.ts); 0 puts it back in the shared pool.
+    // MER-2063: opt-in slots for a person's chat turn (conversation-lane.ts); the default 0 is the old single pool.
     maxConcurrentConversationRuns:
       normalizeOptionalNonNegativeInteger(heartbeat.maxConcurrentConversationRuns) ??
       DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS,

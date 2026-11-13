@@ -89,7 +89,7 @@ describeEmbeddedPostgres("MER-2063: a chat turn is not queued behind board work"
   }
 
   it("starts the chat turn at once while board work keeps waiting", async () => {
-    const f = await fixture({});
+    const f = await fixture({ maxConcurrentConversationRuns: 1 });
     const turn = await heartbeat.wakeup(f.agentId, { source: "assignment", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId: f.chat }, contextSnapshot: { issueId: f.chat, wakeReason: "issue_commented" } });
     expect(turn).not.toBeNull();
@@ -102,8 +102,8 @@ describeEmbeddedPostgres("MER-2063: a chat turn is not queued behind board work"
     expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
   }, 30_000);
 
-  it("a lane of 0 keeps the old single pool: the chat turn waits", async () => {
-    const f = await fixture({ maxConcurrentConversationRuns: 0 });
+  it("without the opt-in setting the old single pool holds: the chat turn waits", async () => {
+    const f = await fixture({});
     await heartbeat.wakeup(f.agentId, { source: "assignment", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId: f.chat }, contextSnapshot: { issueId: f.chat, wakeReason: "issue_commented" } });
     await new Promise((resolve) => setTimeout(resolve, 1_000));
