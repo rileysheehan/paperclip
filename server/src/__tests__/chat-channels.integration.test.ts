@@ -8785,6 +8785,63 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     }
   });
 
+  // MER-2063 (2026-11-14): a /stop sent while the turn showed "queued" answered "Nothing is running" and the turn
+  // ran later anyway, because a queued run does not hold the issue's executionRunId until it starts.
+  it.each(["before", "after"] as const)("Telegram /stop cancels a turn still queued %s the stop arrived only when it was waiting first", async (when) => {
+    const fixture = await seedCompany();
+    const cancelRun = vi.fn(async (runId: string) => {
+      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "chat_session_stopped", finishedAt: new Date(), updatedAt: new Date() })
+        .where(eq(heartbeatRuns.id, runId));
+      return { id: runId, status: "cancelled" };
+    });
+    const { callbacks, endpoint, service } = await configuredTelegramEndpoint(fixture, { cancelRun });
+    try {
+      const thread = makeThread({ channelId: "77227722", id: "telegram:77227722", isDM: true, name: "Telegram stop user" });
+      const send = (id: number, text: string) => deliverMessage({
+        callbacks, endpointId: endpoint.id, provider: "telegram", thread: thread.thread,
+        message: makeMessage({ id: String(id), text, userId: "77227722",
+          raw: { message_id: id, chat: { id: 77227722, type: "private", username: "stop_user" } } }),
+        trigger: "direct_message",
+      });
+      await send(91, "Start a long answer");
+      const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
+      const providerAccountId = (await service.get(endpoint.id)).providerAccountId;
+      const principal = await db.select().from(chatExternalPrincipals).where(and(
+        eq(chatExternalPrincipals.companyId, fixture.companyId), eq(chatExternalPrincipals.provider, "telegram"),
+        eq(chatExternalPrincipals.providerAccountId, providerAccountId ?? "unknown"), eq(chatExternalPrincipals.externalId, "77227722"),
+      )).then((rows) => rows[0]);
+      if (!conversation || !principal) throw new Error("Expected Telegram stop conversation and principal");
+      const intent = await service.createLinkIntent(endpoint.id, principal.id, 1_800);
+      const token = new URL(intent.confirmationUrl).searchParams.get("token");
+      if (!token) throw new Error("Expected Telegram identity-link token");
+      await service.confirmIdentityLink(token, "owner-user");
+      // The admitted turn's own run may already exist; settle it so only the fixture run below is waiting.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, fixture.companyId), inArray(heartbeatRuns.status, ["queued", "running"])));
+      await db.update(issues).set({ executionRunId: null, status: "in_progress", updatedAt: new Date() }).where(eq(issues.id, conversation.issueId));
+      const queuedRunId = randomUUID();
+      const createdAt = when === "before" ? new Date(Date.now() - 60_000) : new Date(Date.now() + 120_000);
+      await db.insert(heartbeatRuns).values({
+        id: queuedRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt,
+        contextSnapshot: { issueId: conversation.issueId, source: "chat:telegram", wakeReason: "issue_commented" },
+      });
+      await send(92, "/stop");
+      if (when === "before") {
+        await vi.waitFor(() => expect(cancelRun).toHaveBeenCalledWith(queuedRunId, "Stopped from the bound chat conversation", expect.objectContaining({ errorCode: "chat_session_stopped" })));
+        expect((await readHeartbeatRunsById(queuedRunId))[0].status).toBe("cancelled");
+        expect((await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n"))
+          .not.toContain("Nothing is running");
+      } else {
+        await vi.waitFor(async () => expect((await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n"))
+          .toContain("Nothing is running"));
+        expect(cancelRun).not.toHaveBeenCalled();
+        expect((await readHeartbeatRunsById(queuedRunId))[0].status).toBe("queued");
+      }
+    } finally {
+      await service.shutdown();
+    }
+  });
+
   async function configuredDiscordEndpoint(
     fixture: Awaited<ReturnType<typeof seedCompany>>,
     overrides: Parameters<typeof createService>[2] = {},
