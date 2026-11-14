@@ -2153,6 +2153,23 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(and(eq(heartbeatRuns.id, current.runId), eq(heartbeatRuns.companyId, endpoint.companyId), eq(heartbeatRuns.agentId, endpoint.assignedAgentId)))
             : [];
           if (run && ["queued", "running", "scheduled_retry"].includes(run.status)) stopRunId = run.id;
+          // MER-2063: a turn still waiting for a run slot is not the issue's execution run yet, so /stop also takes
+          // the newest queued or retrying run of this agent on this same conversation task. Without this, a /stop sent
+          // while the turn showed "queued" answered "Nothing is running" and the turn ran later anyway (2026-11-14).
+          if (!stopRunId) {
+            const [pending] = await db
+              .select({ id: heartbeatRuns.id })
+              .from(heartbeatRuns)
+              .where(and(
+                eq(heartbeatRuns.companyId, endpoint.companyId),
+                eq(heartbeatRuns.agentId, endpoint.assignedAgentId),
+                inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${existingIssue.id}`,
+              ))
+              .orderBy(desc(heartbeatRuns.createdAt))
+              .limit(1);
+            if (pending) stopRunId = pending.id;
+          }
         }
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
