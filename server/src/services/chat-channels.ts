@@ -2153,9 +2153,11 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(and(eq(heartbeatRuns.id, current.runId), eq(heartbeatRuns.companyId, endpoint.companyId), eq(heartbeatRuns.agentId, endpoint.assignedAgentId)))
             : [];
           if (run && ["queued", "running", "scheduled_retry"].includes(run.status)) stopRunId = run.id;
-          // MER-2063: a turn still waiting for a run slot is not the issue's execution run yet, so /stop also takes
-          // the newest queued or retrying run of this agent on this same conversation task. Without this, a /stop sent
-          // while the turn showed "queued" answered "Nothing is running" and the turn ran later anyway (2026-11-14).
+          // MER-2063: a turn still waiting for a run slot is not the issue's execution run yet (the queue stamps
+          // executionRunId only once a run starts), so /stop also takes the newest queued or retrying run of this agent
+          // on this same conversation task that existed when the /stop arrived; a later message's turn is never stopped
+          // (the same cutoff Slack's session stop uses). Without this, a /stop sent while the turn showed "queued"
+          // answered "Nothing is running" and the turn ran later anyway (2026-11-14).
           if (!stopRunId) {
             const [pending] = await db
               .select({ id: heartbeatRuns.id })
@@ -2164,6 +2166,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 eq(heartbeatRuns.companyId, endpoint.companyId),
                 eq(heartbeatRuns.agentId, endpoint.assignedAgentId),
                 inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+                lte(heartbeatRuns.createdAt, activeDelivery.receivedAt),
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${existingIssue.id}`,
               ))
               .orderBy(desc(heartbeatRuns.createdAt))
