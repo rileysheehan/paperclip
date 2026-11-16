@@ -8785,25 +8785,24 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
     }
   });
 
-  // MER-2063 (2026-11-14): a /stop sent while the turn showed "queued" answered "Nothing is running" and the turn
-  // ran later anyway, because a queued run does not hold the issue's executionRunId until it starts.
-  it.each(["before", "after"] as const)("Telegram /stop cancels a turn still queued %s the stop arrived only when it was waiting first", async (when) => {
+  // MER-2063 (2026-11-14, Vasco MER-2461): a /stop sent while the turn showed "queued" answered "Nothing is running"
+  // and the turn ran later anyway, because a queued run does not hold the issue's executionRunId until it starts.
+  // The fallback stops only a run woken by this person's own earlier Telegram message in this conversation.
+  it.each(["earlier_message", "delayed_stop"] as const)("Telegram /stop and a still-queued turn: %s", async (scenario) => {
     const fixture = await seedCompany();
-    const cancelRun = vi.fn(async (runId: string) => {
-      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "chat_session_stopped", finishedAt: new Date(), updatedAt: new Date() })
-        .where(eq(heartbeatRuns.id, runId));
-      return { id: runId, status: "cancelled" };
+    const heartbeat = heartbeatService(db);
+    const { callbacks, endpoint, service } = await configuredTelegramEndpoint(fixture, {
+      cancelRun: (runId, reason, options) => heartbeat.cancelRun(runId, reason, options),
     });
-    const { callbacks, endpoint, service } = await configuredTelegramEndpoint(fixture, { cancelRun });
     try {
       const thread = makeThread({ channelId: "77227722", id: "telegram:77227722", isDM: true, name: "Telegram stop user" });
       const send = (id: number, text: string) => deliverMessage({
         callbacks, endpointId: endpoint.id, provider: "telegram", thread: thread.thread,
         message: makeMessage({ id: String(id), text, userId: "77227722",
-          raw: { message_id: id, chat: { id: 77227722, type: "private", username: "stop_user" } } }),
+          raw: { message_id: id, date: Math.floor(Date.now() / 1_000), chat: { id: 77227722, type: "private", username: "stop_user" } } }),
         trigger: "direct_message",
       });
-      await send(91, "Start a long answer");
+      await send(80, "hello");
       const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
       const providerAccountId = (await service.get(endpoint.id)).providerAccountId;
       const principal = await db.select().from(chatExternalPrincipals).where(and(
@@ -8815,29 +8814,44 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       const token = new URL(intent.confirmationUrl).searchParams.get("token");
       if (!token) throw new Error("Expected Telegram identity-link token");
       await service.confirmIdentityLink(token, "owner-user");
-      // The admitted turn's own run may already exist; settle it so only the fixture run below is waiting.
+      await send(91, "Start a long answer");
+      const [turnLink] = await db.select().from(chatMessageLinks).where(and(
+        eq(chatMessageLinks.endpointId, endpoint.id), eq(chatMessageLinks.direction, "inbound"),
+        eq(chatMessageLinks.providerMessageId, "77227722:91"),
+      ));
+      expect(turnLink?.commentId).toBeTruthy();
+      // Only the fixture runs below wait: settle whatever the admitted messages started.
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(heartbeatRuns.companyId, fixture.companyId), inArray(heartbeatRuns.status, ["queued", "running"])));
       await db.update(issues).set({ executionRunId: null, status: "in_progress", updatedAt: new Date() }).where(eq(issues.id, conversation.issueId));
-      const queuedRunId = randomUUID();
-      const createdAt = when === "before" ? new Date(Date.now() - 60_000) : new Date(Date.now() + 120_000);
-      await db.insert(heartbeatRuns).values({
-        id: queuedRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt,
-        contextSnapshot: { issueId: conversation.issueId, source: "chat:telegram", wakeReason: "issue_commented" },
-      });
-      await send(92, "/stop");
-      if (when === "before") {
-        await vi.waitFor(() => expect(cancelRun).toHaveBeenCalledWith(queuedRunId, "Stopped from the bound chat conversation", expect.objectContaining({ errorCode: "chat_session_stopped" })));
-        expect((await readHeartbeatRunsById(queuedRunId))[0].status).toBe("cancelled");
-        expect((await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n"))
-          .not.toContain("Nothing is running");
+      const chatRunId = randomUUID(), boardRunId = randomUUID();
+      await db.insert(heartbeatRuns).values([
+        { id: chatRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt: new Date(Date.now() - 60_000),
+          contextSnapshot: { issueId: conversation.issueId, source: "chat:telegram", chatConversationId: conversation.id, wakeCommentId: turnLink!.commentId } },
+        // A newer board-origin run on the same task must never be the one stopped.
+        { id: boardRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt: new Date(Date.now() - 1_000),
+          contextSnapshot: { issueId: conversation.issueId, source: "issue.update", wakeReason: "issue_assigned" } },
+      ]);
+      // earlier_message: the /stop (92) follows the turn's message (91) in Telegram's own order.
+      // delayed_stop: the /stop (90) was sent before message 91 but is only processed now; it must not stop that turn.
+      await send(scenario === "earlier_message" ? 92 : 90, "/stop");
+      const status = async (id: string) => (await readHeartbeatRunsById(id))[0]?.status;
+      if (scenario === "earlier_message") {
+        await vi.waitFor(async () => expect(await status(chatRunId)).toBe("cancelled"));
+        expect((await readHeartbeatRunsById(chatRunId))[0]?.errorCode).toBe("chat_session_stopped");
+        expect(await status(boardRunId)).toBe("queued");
+        await service.processPendingPublications();
+        const texts = (await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n");
+        expect(texts).not.toContain("Nothing is running");
+        expect(texts).toMatch(/stopped/i);
       } else {
         await vi.waitFor(async () => expect((await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n"))
           .toContain("Nothing is running"));
-        expect(cancelRun).not.toHaveBeenCalled();
-        expect((await readHeartbeatRunsById(queuedRunId))[0].status).toBe("queued");
+        expect(await status(chatRunId)).toBe("queued");
+        expect(await status(boardRunId)).toBe("queued");
       }
     } finally {
+      await heartbeat.drainActiveRunExecutions?.();
       await service.shutdown();
     }
   });
