@@ -2124,21 +2124,49 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(and(eq(heartbeatRuns.id, current.runId), eq(heartbeatRuns.companyId, endpoint.companyId), eq(heartbeatRuns.agentId, endpoint.assignedAgentId)))
             : [];
           if (run && ["queued", "running", "scheduled_retry"].includes(run.status)) stopRunId = run.id;
-          // MER-2063: a turn still waiting for a run slot is not the issue's execution run yet (the queue stamps
-          // executionRunId only once a run starts), so /stop also takes the newest queued or retrying run of this agent
-          // on this same conversation task that existed when the /stop arrived; a later message's turn is never stopped
-          // (the same cutoff Slack's session stop uses). Without this, a /stop sent while the turn showed "queued"
-          // answered "Nothing is running" and the turn ran later anyway (2026-11-14).
-          if (!stopRunId) {
+          // MER-2063 (Vasco, MER-2461): a turn still waiting for a run slot is not the issue's execution run yet (the
+          // queue stamps executionRunId only once a run starts), so on Telegram /stop also takes a queued or retrying
+          // run of this agent that was woken by THIS person's own earlier message in THIS conversation. Provenance: the
+          // run's wake comment is linked inbound to this conversation and authored by the stopping user, with no agent
+          // author, so board, timer and agent-comment runs never qualify. Ordering: that message's Telegram sequence
+          // (message_id, increasing within a chat) is before the /stop's, so a delayed /stop never stops a newer turn.
+          // A message without a provider sequence is never selected. Without this, a /stop sent while the turn showed
+          // "queued" answered "Nothing is running" and the turn ran later anyway (2026-11-14).
+          const stopSequence = endpoint.provider === "telegram"
+            ? (() => {
+                const message = (activeDelivery.normalizedEvent as { message?: { providerMessageSequence?: unknown } } | null)?.message;
+                const value = message?.providerMessageSequence;
+                return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+              })()
+            : null;
+          if (!stopRunId && stopSequence !== null && existingConversation && principalResolution.userId) {
             const [pending] = await db
               .select({ id: heartbeatRuns.id })
               .from(heartbeatRuns)
+              .innerJoin(chatMessageLinks, and(
+                eq(chatMessageLinks.companyId, endpoint.companyId),
+                eq(chatMessageLinks.endpointId, endpoint.id),
+                eq(chatMessageLinks.conversationId, existingConversation.id),
+                eq(chatMessageLinks.direction, "inbound"),
+                sql`${chatMessageLinks.commentId}::text = ${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
+              ))
+              .innerJoin(issueComments, and(
+                eq(issueComments.id, chatMessageLinks.commentId),
+                eq(issueComments.companyId, endpoint.companyId),
+                eq(issueComments.issueId, existingIssue.id),
+                eq(issueComments.authorUserId, principalResolution.userId),
+                isNull(issueComments.authorAgentId),
+              ))
+              .innerJoin(chatDeliveries, eq(chatDeliveries.id, chatMessageLinks.deliveryId))
               .where(and(
                 eq(heartbeatRuns.companyId, endpoint.companyId),
                 eq(heartbeatRuns.agentId, endpoint.assignedAgentId),
                 inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
-                lte(heartbeatRuns.createdAt, activeDelivery.receivedAt),
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${existingIssue.id}`,
+                ne(chatDeliveries.id, activeDelivery.id),
+                sql`case when jsonb_typeof(${chatDeliveries.normalizedEvent} #> '{message,providerMessageSequence}') = 'number'
+                  then (${chatDeliveries.normalizedEvent} #>> '{message,providerMessageSequence}')::numeric < ${stopSequence}
+                  else false end`,
               ))
               .orderBy(desc(heartbeatRuns.createdAt))
               .limit(1);
