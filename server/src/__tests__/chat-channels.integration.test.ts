@@ -8815,11 +8815,11 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       if (!token) throw new Error("Expected Telegram identity-link token");
       await service.confirmIdentityLink(token, "owner-user");
       await send(91, "Start a long answer");
-      const [turnLink] = await db.select().from(chatMessageLinks).where(and(
+      const inbound = await db.select().from(chatMessageLinks).where(and(
         eq(chatMessageLinks.endpointId, endpoint.id), eq(chatMessageLinks.direction, "inbound"),
-        eq(chatMessageLinks.providerMessageId, "77227722:91"),
       ));
-      expect(turnLink?.commentId).toBeTruthy();
+      const turnLink = inbound.find((row) => row.providerMessageId.split(":").at(-1) === "91");
+      expect(turnLink?.commentId, JSON.stringify(inbound.map((row) => [row.providerMessageId, row.commentId]))).toBeTruthy();
       // Only the fixture runs below wait: settle whatever the admitted messages started.
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(heartbeatRuns.companyId, fixture.companyId), inArray(heartbeatRuns.status, ["queued", "running"])));
@@ -8836,10 +8836,16 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       // delayed_stop: the /stop (90) was sent before message 91 but is only processed now; it must not stop that turn.
       await send(scenario === "earlier_message" ? 92 : 90, "/stop");
       const status = async (id: string) => (await readHeartbeatRunsById(id))[0]?.status;
+      // Not stopped by /stop: a freed slot may let the scheduler start (and here fail) the run, which is not a stop.
+      const notStopped = async (id: string) => {
+        const [run] = await readHeartbeatRunsById(id);
+        expect(run?.status).not.toBe("cancelled");
+        expect(run?.errorCode ?? null).not.toBe("chat_session_stopped");
+      };
       if (scenario === "earlier_message") {
         await vi.waitFor(async () => expect(await status(chatRunId)).toBe("cancelled"));
         expect((await readHeartbeatRunsById(chatRunId))[0]?.errorCode).toBe("chat_session_stopped");
-        expect(await status(boardRunId)).toBe("queued");
+        await notStopped(boardRunId);
         await service.processPendingPublications();
         const texts = (await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n");
         expect(texts).not.toContain("Nothing is running");
@@ -8847,8 +8853,8 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       } else {
         await vi.waitFor(async () => expect((await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n"))
           .toContain("Nothing is running"));
-        expect(await status(chatRunId)).toBe("queued");
-        expect(await status(boardRunId)).toBe("queued");
+        await notStopped(chatRunId);
+        await notStopped(boardRunId);
       }
     } finally {
       await heartbeat.drainActiveRunExecutions?.();
