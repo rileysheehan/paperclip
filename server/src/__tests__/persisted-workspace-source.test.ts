@@ -376,6 +376,13 @@ describe("persisted Git workspace source", () => {
       expect(persistedRepositoryIdentity(value)).toBeNull();
     });
 
+    it("still trims the recorded URL for the exact-text match, as before", async () => {
+      const { original, input } = await hosted();
+      await setOrigin(original, "https://example.invalid/owner/original");
+      expect(await resolvePersistedGitWorkspaceSource({ ...input,
+        workspace: { ...input.workspace, repoUrl: "https://example.invalid/owner/original \n" } })).toBe(original);
+    });
+
     it("keeps exact text on another host: an SSH origin does not match its HTTPS record there", async () => {
       const { original, input } = await hosted();
       const generic = { ...input, workspace: { ...input.workspace, repoUrl: "https://example.invalid/owner/original" } };
