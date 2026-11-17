@@ -293,8 +293,9 @@ describe("persisted Git workspace source", () => {
     expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
   });
 
-  describe("repository identity across transport spellings", () => {
-    const recorded = "https://example.invalid/owner/original";
+  describe("repository identity across GitHub's transport spellings", () => {
+    const recorded = "https://github.com/owner/original";
+    const identity = "github.com/owner/original";
     async function hosted() {
       const setup = await fixture();
       const workspace = { ...setup.workspace, repoUrl: recorded };
@@ -303,62 +304,96 @@ describe("persisted Git workspace source", () => {
     const setOrigin = (repo: string, url: string) => exec("git", ["-C", repo, "remote", "set-url", "origin", url]);
 
     it.each([
+      "git@github.com:owner/original.git",
+      "git@github.com:owner/original",
+      "git@GitHub.com:Owner/Original.git",
+      "ssh://git@github.com/owner/original.git",
+      "ssh://git@github.com:22/owner/original.git/",
+      "https://github.com/owner/original.git",
+      "https://github.com/owner/original/",
+      "https://GitHub.com/OWNER/original",
+    ])("names the recorded GitHub repository: %s", value => {
+      expect(persistedRepositoryIdentity(value)).toBe(identity);
+      expect(persistedRepositoryIdentity(recorded)).toBe(identity);
+    });
+
+    it.each([
+      "git@github.com:owner/other.git",
+      "git@github.com:someone/original.git",
+      "https://github.com/owner/original-2",
+      "https://github.com/owner/original.github",
+    ])("names another GitHub repository: %s", value => {
+      const other = persistedRepositoryIdentity(value);
+      expect(other).not.toBeNull();
+      expect(other).not.toBe(identity);
+    });
+
+    it.each([
+      // Any other host keeps exact text: its server may tell these spellings apart.
       "git@example.invalid:owner/original.git",
-      "git@example.invalid:owner/original",
-      "git@EXAMPLE.invalid:Owner/Original.GIT",
       "ssh://git@example.invalid/owner/original.git",
-      "ssh://git@example.invalid:22/owner/original.git/",
-      "https://example.invalid/owner/original.git",
-      "https://example.invalid/owner/original/",
-      "https://Example.Invalid/OWNER/original",
-      "https://example.invalid:443/owner/original.git",
-    ])("names the recorded repository: %s", value => {
-      expect(persistedRepositoryIdentity(value)).toBe("example.invalid/owner/original");
-      expect(persistedRepositoryIdentity(recorded)).toBe("example.invalid/owner/original");
-    });
-
-    it.each([
-      "git@example.invalid:owner/other.git",
-      "git@example.invalid:someone/original.git",
+      "ssh://git@example.invalid/owner/original",
+      "https://example.invalid/owner/original",
+      "https://github.com.evil/owner/original",
       "git@elsewhere.invalid:owner/original.git",
-      "https://example.invalid.evil/owner/original",
-    ])("names another repository: %s", value => {
-      const identity = persistedRepositoryIdentity(value);
-      expect(identity).not.toBeNull();
-      expect(identity).not.toBe("example.invalid/owner/original");
-    });
-
-    it.each([
-      "deploy@example.invalid:owner/original.git",
-      "example.invalid:owner/original.git",
-      "git@example.invalid:/owner/original.git",
-      "ssh://deploy@example.invalid/owner/original.git",
-      "ssh://example.invalid/owner/original.git",
-      "ssh://git@example.invalid:2222/owner/original.git",
-      "https://token@example.invalid/owner/original.git",
-      "https://user:secret@example.invalid/owner/original.git",
-      "https://example.invalid:8443/owner/original.git",
-      "https://example.invalid/owner/original.git?ref=x",
-      "https://example.invalid/owner/original.git?",
-      "https://example.invalid/owner/original.git#main",
-      "http://example.invalid/owner/original.git",
-      "git://example.invalid/owner/original.git",
+      // Not one of GitHub's own spellings.
+      "deploy@github.com:owner/original.git",
+      "github.com:owner/original.git",
+      "git@github.com:/owner/original.git",
+      "ssh://deploy@github.com/owner/original.git",
+      "ssh://github.com/owner/original.git",
+      "ssh://git@github.com:2222/owner/original.git",
+      "https://token@github.com/owner/original.git",
+      "https://user:secret@github.com/owner/original.git",
+      "https://github.com:443/owner/original.git",
+      "https://github.com:8443/owner/original.git",
+      "https://github.com/owner/original.git?ref=x",
+      "https://github.com/owner/original.git?",
+      "https://github.com/owner/original.git#main",
+      "http://github.com/owner/original.git",
+      "git://github.com/owner/original.git",
       "file:///srv/owner/original.git",
       "/srv/owner/original.git",
-      "https://example.invalid/group/owner/original.git",
-      "https://example.invalid/owner",
-      "https://example.invalid/owner//original",
-      "https://example.invalid/owner/..",
-      "https://example.invalid/owner/orig%69nal",
-      "git@example.invalid:owner/../original.git",
+      " https://github.com/owner/original",
+      // Nested, dot, encoded or control-character paths are never normalised into a clean one.
+      "https://github.com/group/owner/original.git",
+      "https://github.com/owner",
+      "https://github.com/owner//original",
+      "https://github.com/owner/..",
+      "https://github.com/owner/..git",
+      "https://github.com/owner/orig%69nal",
+      "https://github.com/-owner/original",
+      "git@github.com:owner/../original.git",
+      "ssh://git@github.com/owner/x/../original.git",
+      "ssh://git@github.com/owner/x/%2e%2e/original.git",
+      "ssh://git@github.com/owner/x/%2E%2E/original.git",
+      "ssh://git@github.com/owner/orig\ninal.git",
+      "https://github.com/owner/orig\ninal",
+      "https://github.com/owner/original\n",
+      "git@github.com:owner/orig\tinal.git",
       "",
     ])("has no repository identity: %j", value => {
       expect(persistedRepositoryIdentity(value)).toBeNull();
     });
 
+    it("keeps exact text on another host: an SSH origin does not match its HTTPS record there", async () => {
+      const { original, input } = await hosted();
+      const generic = { ...input, workspace: { ...input.workspace, repoUrl: "https://example.invalid/owner/original" } };
+      await setOrigin(original, "git@example.invalid:owner/original.git");
+      await expect(resolvePersistedGitWorkspaceSource(generic)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+      await setOrigin(original, "https://example.invalid/owner/original.git");
+      await expect(resolvePersistedGitWorkspaceSource(generic)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+      await setOrigin(original, "https://example.invalid/owner/original");
+      expect(await resolvePersistedGitWorkspaceSource(generic)).toBe(original);
+    });
+
     it("reuses a worktree whose owner was cloned over SSH for a workspace recorded over HTTPS", async () => {
       const { original, worktree, input } = await hosted();
-      await setOrigin(original, "git@example.invalid:owner/original.git");
+      await setOrigin(original, "git@github.com:owner/original.git");
       expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
       expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
     });
@@ -367,15 +402,17 @@ describe("persisted Git workspace source", () => {
       const { original, input } = await hosted();
       await setOrigin(original, recorded);
       expect(await resolvePersistedGitWorkspaceSource({ ...input,
-        workspace: { ...input.workspace, repoUrl: "git@example.invalid:owner/original.git" } })).toBe(original);
+        workspace: { ...input.workspace, repoUrl: "git@github.com:owner/original.git" } })).toBe(original);
     });
 
     it.each([
-      "git@example.invalid:owner/other.git",
-      "git@example.invalid:someone/original.git",
+      "git@github.com:owner/other.git",
+      "git@github.com:someone/original.git",
       "git@elsewhere.invalid:owner/original.git",
-      "ssh://deploy@example.invalid/owner/original.git",
-      "ssh://git@example.invalid:2222/owner/original.git",
+      "ssh://deploy@github.com/owner/original.git",
+      "ssh://git@github.com:2222/owner/original.git",
+      "ssh://git@github.com/owner/x/../original.git",
+      "ssh://git@github.com/owner/x/%2e%2e/original.git",
     ])("still refuses reuse when the SSH origin is %s", async origin => {
       const { original, input } = await hosted();
       await setOrigin(original, origin);
@@ -386,7 +423,7 @@ describe("persisted Git workspace source", () => {
 
     it("still refuses two origin URLs even when both name the recorded repository", async () => {
       const { original, input } = await hosted();
-      await setOrigin(original, "git@example.invalid:owner/original.git");
+      await setOrigin(original, "git@github.com:owner/original.git");
       await exec("git", ["-C", original, "config", "--add", "remote.origin.url", recorded]);
       await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
         reasonCode: "source_repository_mismatch",
@@ -396,7 +433,7 @@ describe("persisted Git workspace source", () => {
     it("does not let an insteadOf alias vouch for the recorded repository", async () => {
       const { original, input } = await hosted();
       await setOrigin(original, "work-alias:owner/original.git");
-      await exec("git", ["-C", original, "config", "url.git@example.invalid:.insteadOf", "work-alias:"]);
+      await exec("git", ["-C", original, "config", "url.git@github.com:.insteadOf", "work-alias:"]);
       await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
         reasonCode: "source_repository_mismatch",
       } } });
@@ -405,8 +442,8 @@ describe("persisted Git workspace source", () => {
     it("rebuilds a missing worktree from the retained SSH owner, never from another repository", async () => {
       const { original, replacement, worktree, input } = await hosted();
       await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
-      await setOrigin(original, "git@example.invalid:owner/original.git");
-      await setOrigin(replacement, "git@example.invalid:owner/replacement.git");
+      await setOrigin(original, "git@github.com:owner/original.git");
+      await setOrigin(replacement, "git@github.com:owner/replacement.git");
       expect(await resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement, original] })).toBe(original);
       await expect(resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement] })).rejects.toMatchObject({
         resultJson: { workspaceValidation: { reasonCode: "source_repository_unavailable" } },
@@ -414,7 +451,7 @@ describe("persisted Git workspace source", () => {
     });
 
     it("accepts a materialized source that stores the SSH spelling, and refuses another repository", async () => {
-      for (const [origin, admitted] of [["git@example.invalid:owner/original.git", true], ["git@example.invalid:owner/other.git", false]] as const) {
+      for (const [origin, admitted] of [["git@github.com:owner/original.git", true], ["git@github.com:owner/other.git", false]] as const) {
         const { root, original, input } = await hosted();
         const restored = path.join(root, "restored-source");
         const missingWorktree = path.join(root, "missing-worktree");
