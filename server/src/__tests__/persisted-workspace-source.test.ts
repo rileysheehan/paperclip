@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resolvePersistedGitWorkspaceSource } from "../services/persisted-workspace-source.js";
+import { persistedRepositoryIdentity, resolvePersistedGitWorkspaceSource } from "../services/persisted-workspace-source.js";
 
 const exec = promisify(execFile);
 const roots: string[] = [];
@@ -291,6 +291,147 @@ describe("persisted Git workspace source", () => {
       workspaceValidation: { reasonCode: "source_registration_unproven" },
     } });
     expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
+  });
+
+  describe("repository identity across transport spellings", () => {
+    const recorded = "https://example.invalid/owner/original";
+    async function hosted() {
+      const setup = await fixture();
+      const workspace = { ...setup.workspace, repoUrl: recorded };
+      return { ...setup, workspace, input: { ...setup.input, workspace } };
+    }
+    const setOrigin = (repo: string, url: string) => exec("git", ["-C", repo, "remote", "set-url", "origin", url]);
+
+    it.each([
+      "git@example.invalid:owner/original.git",
+      "git@example.invalid:owner/original",
+      "git@EXAMPLE.invalid:Owner/Original.GIT",
+      "ssh://git@example.invalid/owner/original.git",
+      "ssh://git@example.invalid:22/owner/original.git/",
+      "https://example.invalid/owner/original.git",
+      "https://example.invalid/owner/original/",
+      "https://Example.Invalid/OWNER/original",
+      "https://example.invalid:443/owner/original.git",
+    ])("names the recorded repository: %s", value => {
+      expect(persistedRepositoryIdentity(value)).toBe("example.invalid/owner/original");
+      expect(persistedRepositoryIdentity(recorded)).toBe("example.invalid/owner/original");
+    });
+
+    it.each([
+      "git@example.invalid:owner/other.git",
+      "git@example.invalid:someone/original.git",
+      "git@elsewhere.invalid:owner/original.git",
+      "https://example.invalid.evil/owner/original",
+    ])("names another repository: %s", value => {
+      const identity = persistedRepositoryIdentity(value);
+      expect(identity).not.toBeNull();
+      expect(identity).not.toBe("example.invalid/owner/original");
+    });
+
+    it.each([
+      "deploy@example.invalid:owner/original.git",
+      "example.invalid:owner/original.git",
+      "git@example.invalid:/owner/original.git",
+      "ssh://deploy@example.invalid/owner/original.git",
+      "ssh://example.invalid/owner/original.git",
+      "ssh://git@example.invalid:2222/owner/original.git",
+      "https://token@example.invalid/owner/original.git",
+      "https://user:secret@example.invalid/owner/original.git",
+      "https://example.invalid:8443/owner/original.git",
+      "https://example.invalid/owner/original.git?ref=x",
+      "https://example.invalid/owner/original.git?",
+      "https://example.invalid/owner/original.git#main",
+      "http://example.invalid/owner/original.git",
+      "git://example.invalid/owner/original.git",
+      "file:///srv/owner/original.git",
+      "/srv/owner/original.git",
+      "https://example.invalid/group/owner/original.git",
+      "https://example.invalid/owner",
+      "https://example.invalid/owner//original",
+      "https://example.invalid/owner/..",
+      "https://example.invalid/owner/orig%69nal",
+      "git@example.invalid:owner/../original.git",
+      "",
+    ])("has no repository identity: %j", value => {
+      expect(persistedRepositoryIdentity(value)).toBeNull();
+    });
+
+    it("reuses a worktree whose owner was cloned over SSH for a workspace recorded over HTTPS", async () => {
+      const { original, worktree, input } = await hosted();
+      await setOrigin(original, "git@example.invalid:owner/original.git");
+      expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+      expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
+    });
+
+    it("reuses a worktree recorded with the SSH spelling whose owner now stores HTTPS", async () => {
+      const { original, input } = await hosted();
+      await setOrigin(original, recorded);
+      expect(await resolvePersistedGitWorkspaceSource({ ...input,
+        workspace: { ...input.workspace, repoUrl: "git@example.invalid:owner/original.git" } })).toBe(original);
+    });
+
+    it.each([
+      "git@example.invalid:owner/other.git",
+      "git@example.invalid:someone/original.git",
+      "git@elsewhere.invalid:owner/original.git",
+      "ssh://deploy@example.invalid/owner/original.git",
+      "ssh://git@example.invalid:2222/owner/original.git",
+    ])("still refuses reuse when the SSH origin is %s", async origin => {
+      const { original, input } = await hosted();
+      await setOrigin(original, origin);
+      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+    });
+
+    it("still refuses two origin URLs even when both name the recorded repository", async () => {
+      const { original, input } = await hosted();
+      await setOrigin(original, "git@example.invalid:owner/original.git");
+      await exec("git", ["-C", original, "config", "--add", "remote.origin.url", recorded]);
+      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+    });
+
+    it("does not let an insteadOf alias vouch for the recorded repository", async () => {
+      const { original, input } = await hosted();
+      await setOrigin(original, "work-alias:owner/original.git");
+      await exec("git", ["-C", original, "config", "url.git@example.invalid:.insteadOf", "work-alias:"]);
+      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+        reasonCode: "source_repository_mismatch",
+      } } });
+    });
+
+    it("rebuilds a missing worktree from the retained SSH owner, never from another repository", async () => {
+      const { original, replacement, worktree, input } = await hosted();
+      await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
+      await setOrigin(original, "git@example.invalid:owner/original.git");
+      await setOrigin(replacement, "git@example.invalid:owner/replacement.git");
+      expect(await resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement, original] })).toBe(original);
+      await expect(resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement] })).rejects.toMatchObject({
+        resultJson: { workspaceValidation: { reasonCode: "source_repository_unavailable" } },
+      });
+    });
+
+    it("accepts a materialized source that stores the SSH spelling, and refuses another repository", async () => {
+      for (const [origin, admitted] of [["git@example.invalid:owner/original.git", true], ["git@example.invalid:owner/other.git", false]] as const) {
+        const { root, original, input } = await hosted();
+        const restored = path.join(root, "restored-source");
+        const missingWorktree = path.join(root, "missing-worktree");
+        const materializeOriginalRepository = vi.fn(async () => {
+          await exec("git", ["clone", original, restored]);
+          await setOrigin(restored, origin);
+          return restored;
+        });
+        const result = resolvePersistedGitWorkspaceSource({ ...input,
+          workspace: { ...input.workspace, cwd: missingWorktree, providerRef: missingWorktree },
+          candidateBaseCwds: [restored], materializeOriginalRepository,
+        });
+        if (admitted) expect(await result).toBe(restored);
+        else await expect(result).rejects.toMatchObject({ resultJson: { workspaceValidation: { reasonCode: "source_repository_unavailable" } } });
+        expect(materializeOriginalRepository).toHaveBeenCalledTimes(1);
+      }
+    });
   });
 
 });
