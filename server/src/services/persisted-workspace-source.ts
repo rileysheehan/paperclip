@@ -50,6 +50,57 @@ async function readOrigin(cwd: string): Promise<string | null> {
   }).catch(() => null);
 }
 
+const REPOSITORY_SEGMENT = /^[a-z0-9_.-]+$/;
+const REPOSITORY_HOST = /^[a-z0-9-]+(\.[a-z0-9-]+)*$/;
+
+/** `host/owner/repo` (lower case) for the spellings Git stores for one hosted repository:
+ * `https://host/owner/repo`, `ssh://git@host[:22]/owner/repo` and scp-like `git@host:owner/repo`,
+ * each with or without `.git` or a trailing slash. Anything else (credentials, another SSH user,
+ * another port, a query, a fragment, a nested or dot path, a local path) has no identity here and
+ * can match the recorded URL only as exact text. */
+export function persistedRepositoryIdentity(value: string): string | null {
+  const url = value.trim();
+  let host: string;
+  let repositoryPath: string;
+  const scp = /^git@([^/:@\s]+):([^\s]+)$/.exec(url);
+  if (scp) {
+    host = scp[1]!;
+    repositoryPath = scp[2]!;
+  } else {
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return null;
+    }
+    if (parsed.password || parsed.search || parsed.hash || url.includes("?") || url.includes("#")) return null;
+    if (parsed.protocol === "https:") {
+      if (parsed.username || parsed.port) return null;
+    } else if (parsed.protocol === "ssh:") {
+      if (parsed.username !== "git" || (parsed.port && parsed.port !== "22")) return null;
+    } else {
+      return null;
+    }
+    host = parsed.hostname;
+    if (!parsed.pathname.startsWith("/")) return null;
+    repositoryPath = parsed.pathname.slice(1);
+  }
+  host = host.toLowerCase();
+  const parts = repositoryPath.replace(/\/$/, "").replace(/\.git$/i, "").toLowerCase().split("/");
+  if (!REPOSITORY_HOST.test(host) || parts.length !== 2
+    || parts.some(part => !REPOSITORY_SEGMENT.test(part) || part === "." || part === "..")) return null;
+  return `${host}/${parts[0]}/${parts[1]}`;
+}
+
+/** The stored origin names the recorded repository: the same text, as before, or the same
+ * `host/owner/repo` in another transport spelling. A missing or ambiguous origin never matches. */
+function originMatchesRecordedRepository(origin: string | null, recorded: string): boolean {
+  if (origin === null) return false;
+  if (origin === recorded.trim()) return true;
+  const identity = persistedRepositoryIdentity(origin);
+  return identity !== null && identity === persistedRepositoryIdentity(recorded);
+}
+
 async function gitDirectory(cwd: string, flag: "--absolute-git-dir" | "--git-common-dir"): Promise<string | null> {
   const directory = await exec("git", ["rev-parse", "--path-format=absolute", flag], {
     cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
@@ -163,7 +214,7 @@ export async function resolvePersistedGitWorkspaceSource(input: {
       const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: existing, repoRoot: owner, expectedBranchName: null });
       if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
       if (!inspection.valid || !await hasLinkedWorktreeStorage(existing, owner)) continue;
-      if (workspace.repoUrl && await readOrigin(owner) !== workspace.repoUrl.trim()) {
+      if (workspace.repoUrl && !originMatchesRecordedRepository(await readOrigin(owner), workspace.repoUrl)) {
         repositoryMismatch = true;
         continue;
       }
@@ -181,7 +232,7 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   // primary is never a fallback for a missing historical worktree.
   let failedInspection: ManagedGitInspectionDiagnostic | null = null;
   for (const candidate of knownRoots) {
-    if (workspace.repoUrl && await readOrigin(candidate) !== workspace.repoUrl.trim()) continue;
+    if (workspace.repoUrl && !originMatchesRecordedRepository(await readOrigin(candidate), workspace.repoUrl)) continue;
     const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: candidate, repoRoot: candidate, expectedBranchName: null });
     if (inspection.valid) return candidate;
     if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
@@ -194,7 +245,7 @@ export async function resolvePersistedGitWorkspaceSource(input: {
     const materialized = await input.materializeOriginalRepository();
     const owner = await canonicalDirectory(materialized);
     const expectedRoots = await roots();
-    if (owner && expectedRoots.has(owner) && await readOrigin(owner) === workspace.repoUrl.trim()) return owner;
+    if (owner && expectedRoots.has(owner) && originMatchesRecordedRepository(await readOrigin(owner), workspace.repoUrl)) return owner;
   }
   fail(workspace, "source_repository_unavailable");
 }
