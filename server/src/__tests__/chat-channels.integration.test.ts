@@ -8547,7 +8547,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
   // Vasco MER-2525: Telegram message ids are ordered only within one chat. A basic group that migrates to a supergroup
   // keeps this conversation, so a turn from the old group must still be stopped by a /stop from the new one, whatever
   // the two numbers are (old 91, new 2), while same-chat ordering still protects a newer turn after migration.
-  it.each(["earlier_message", "delayed_stop", "after_migration", "after_migration_delayed"] as const)("Telegram /stop and a still-queued turn: %s", async (scenario) => {
+  it.each(["earlier_message", "delayed_stop", "after_migration", "after_migration_late_membership", "after_migration_delayed"] as const)("Telegram /stop and a still-queued turn: %s", async (scenario) => {
     const fixture = await seedCompany();
     const heartbeat = heartbeatService(db);
     // The factory wraps this real cancellation in a vi.fn spy, so the test also asserts which runs it was asked to stop.
@@ -8606,7 +8606,22 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       if (scenario === "after_migration_delayed") await migrate();
       const turnId = scenario === "after_migration_delayed" ? 5 : 91;
       await send(turnId, "Start a long answer");
-      if (scenario === "after_migration") await migrate();
+      if (scenario === "after_migration" || scenario === "after_migration_late_membership") await migrate();
+      if (scenario === "after_migration_late_membership") {
+        // Vasco MER-2578: an old-group membership update sent before the migration (update 45 < 46), e.g. a bot
+        // promotion, is only applied now. It is keyed to the old chat, so it is not stale against the migration, and
+        // it used to replace the old resource's metadata and erase `migratedTo`.
+        const late = await service.handleWebhook(endpoint.publicId, "telegram", new Request("https://paperclip.example/telegram", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ update_id: 45, my_chat_member: {
+            chat: { id: Number(oldChat), type: "group", title: "Telegram stop group" },
+            new_chat_member: { status: "administrator" } } }),
+        }));
+        expect(late.status).toBe(202);
+        const [oldResource] = await db.select().from(chatEndpointResources).where(and(
+          eq(chatEndpointResources.endpointId, endpoint.id), eq(chatEndpointResources.providerResourceId, oldChat)));
+        expect(oldResource?.metadata).toMatchObject({ source: "my_chat_member", memberStatus: "administrator", migratedTo: newChat });
+      }
       if (group) {
         const [migrated] = await readChatConversationsByEndpointId(endpoint.id);
         expect(migrated).toMatchObject({ id: conversation.id, issueId: conversation.issueId, externalThreadId: `telegram:${newChat}` });
@@ -8630,7 +8645,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
       ]);
       // earlier_message: the /stop (92) follows the turn's message (91) in Telegram's own order.
       // delayed_stop: the /stop (90) was sent before message 91 but is only processed now; it must not stop that turn.
-      const stopId = { earlier_message: 92, delayed_stop: 90, after_migration: 2, after_migration_delayed: 3 }[scenario];
+      const stopId = { earlier_message: 92, delayed_stop: 90, after_migration: 2, after_migration_late_membership: 2, after_migration_delayed: 3 }[scenario];
       await send(stopId, "/stop");
       const runOf = async (id: string) => {
         const [run] = await readHeartbeatRunsById(id);
@@ -8643,7 +8658,7 @@ describeEmbeddedPostgres("chat channel control-plane integration", () => {
         expect(run.status).not.toBe("cancelled");
         expect(run.errorCode ?? null).not.toBe("chat_session_stopped");
       };
-      if (scenario === "earlier_message" || scenario === "after_migration") {
+      if (scenario === "earlier_message" || scenario === "after_migration" || scenario === "after_migration_late_membership") {
         await vi.waitFor(async () => expect((await runOf(chatRunId)).status).toBe("cancelled"));
         expect((await runOf(chatRunId)).errorCode).toBe("chat_session_stopped");
         await notStopped(boardRunId);
