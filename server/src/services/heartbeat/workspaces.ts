@@ -1348,6 +1348,9 @@ export type ResolvedWorkspaceForRun = {
     repoRef: string | null;
   }>;
   warnings: string[];
+  /** Reused-worktree sources admitted by repository identity rather than exact text (MER-2514); the heartbeat
+   * records each as a host-owned run event for the attempt that starts the provider. */
+  repositoryIdentityAdmissions?: PersistedRepositoryIdentityAdmission[];
   /**
    * True when project workspaces exist for the run but none could be used, so `cwd` is the
    * agent-home fallback rather than a configured or materialized project workspace path. The
@@ -3465,6 +3468,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
       },
       workspaceHints: [],
       warnings: identityAdmissions.map(formatPersistedRepositoryIdentityAdmission),
+      repositoryIdentityAdmissions: identityAdmissions,
       baseCwdFallback: false,
       materializationFailures: [],
     };
