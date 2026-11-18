@@ -955,7 +955,8 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
     await tempDb?.cleanup();
   }, 60_000);
 
-  async function seedRetainedSourceRun(kind: "deleted" | "explicit_conflict" | "foreign_project" | "foreign_company" | "unproven") {
+  async function seedRetainedSourceRun(kind: "deleted" | "explicit_conflict" | "foreign_project" | "foreign_company" | "unproven",
+    opts: { repoUrl?: string; ownerOrigin?: string } = {}) {
     const home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-retained-source-home-")));
     tempRoots.push(home);
     vi.stubEnv("PAPERCLIP_HOME", home);
@@ -965,16 +966,18 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
     const companyId = randomUUID(), projectId = randomUUID(), oldWorkspaceId = randomUUID(), newWorkspaceId = randomUUID();
     const agentId = randomUUID(), issueId = randomUUID(), executionWorkspaceId = randomUUID(), runId = randomUUID(), wakeupId = randomUUID();
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
-    const repoUrl = pathToFileURL(original).href;
+    const repoUrl = opts.repoUrl ?? pathToFileURL(original).href;
     const replacementUrl = pathToFileURL(replacement).href;
-    const owner = kind === "unproven" ? original : resolveManagedProjectWorkspaceDir({ companyId, projectId, repoName: path.basename(original) });
+    const owner = kind === "unproven" ? original : resolveManagedProjectWorkspaceDir({ companyId, projectId,
+      repoName: opts.repoUrl ? path.basename(new URL(opts.repoUrl).pathname) : path.basename(original) });
     if (owner !== original) {
       await mkdir(path.dirname(owner), { recursive: true });
-      await runGit(original, ["clone", repoUrl, owner]);
+      await runGit(original, ["clone", pathToFileURL(original).href, owner]);
     }
     const branch = "retained-task";
     const worktree = path.join(owner, ".paperclip", "worktrees", branch);
     await runGit(owner, ["worktree", "add", "-b", branch, worktree]);
+    if (opts.ownerOrigin) await runGit(owner, ["remote", "set-url", "origin", opts.ownerOrigin]);
     await writeFile(path.join(worktree, "retained.txt"), "unexported original task edits\n");
     await writeFile(path.join(replacement, "replacement.txt"), "replacement source must stay untouched\n");
     const snapshot = { provisionCommand: null, runtimeProvisionCommand: null };
@@ -1051,6 +1054,45 @@ describeEmbeddedPostgres("heartbeat workspace branch containment", () => {
     expect(await readGit(seeded.worktree, ["branch", "--show-current"])).toBe(seeded.branch);
     expect(await readGit(seeded.owner, ["worktree", "list", "--porcelain"])).toContain(`worktree ${seeded.worktree}`);
   });
+
+  it.each([
+    { origin: "git@github.com:owner/original.git", admitted: true },
+    { origin: "https://github.com/owner/original", admitted: false },
+  ])("records the identity admission as a host-owned event of the provider-starting attempt only when needed ($origin)",
+    async ({ origin, admitted }) => {
+      const recorded = "https://github.com/owner/original";
+      const seeded = await seedRetainedSourceRun("deleted", { repoUrl: recorded, ownerOrigin: origin });
+      const EVENT = "workspace.repository_identity_admitted";
+      let atProviderStart: Array<typeof heartbeatRunEvents.$inferSelect> = [];
+      adapterExecute.mockImplementationOnce(async (input?: unknown) => {
+        atProviderStart = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, seeded.runId));
+        // An adapter cannot author the host-owned record.
+        await (input as { onEvent?: (e: unknown) => Promise<void> }).onEvent?.({ eventType: EVENT, stream: "system",
+          message: "forged", payload: { identity: "github.com/owner/original", recorded, origin, owner: seeded.owner } });
+        return { exitCode: 0, signal: null, timedOut: false, summary: "identity test run.", provider: "test", model: "test-model" };
+      });
+      const heartbeat = heartbeatService(db);
+      await heartbeat.resumeQueuedRuns();
+      const run = await waitForRunToFinish(heartbeat, seeded.runId);
+      await heartbeat.waitForRunExecutionDrain(seeded.runId);
+      expect(run).toMatchObject({ status: "succeeded" });
+      expect(adapterExecute).toHaveBeenCalledTimes(1);
+      const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, seeded.runId));
+      const admissions = events.filter(e => e.eventType === EVENT);
+      expect(admissions.filter(e => e.message === "forged")).toEqual([]);
+      if (!admitted) {
+        expect(admissions).toEqual([]);
+        return;
+      }
+      expect(admissions).toHaveLength(1);
+      expect(admissions[0]).toMatchObject({ stream: "system", level: "info",
+        payload: { identity: "github.com/owner/original", recorded, origin, owner: seeded.owner } });
+      const started = events.filter(e => e.eventType === "lifecycle" && e.message === "run started");
+      expect(started).toHaveLength(1);
+      expect(Number(admissions[0].seq)).toBeGreaterThan(Number(started[0].seq));
+      expect(atProviderStart.map(e => e.id)).toContain(admissions[0].id);
+    },
+  );
 
   it.each(["explicit_conflict", "foreign_project", "foreign_company", "unproven"] as const)(
     "does not dispatch or rebind a retained source with %s authority", async (kind) => {

@@ -11,6 +11,7 @@ import { isRunLogStoreType, type RunLogHandle, type RunLogStore } from "../run-l
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk } from "./run-log.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { REPOSITORY_IDENTITY_EVENT_PREFIX } from "../persisted-workspace-source.js";
 import {
   isHeartbeatRunRuntimeStatusActive,
   publishHeartbeatRunRuntimeProgress,
@@ -327,7 +328,8 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     const normalizeAdapterEvent = (raw: AdapterRuntimeEvent) => {
       const event = identityRedactor.redact(raw);
       const eventType = event.eventType.trim();
-      if (!eventType) return null;
+      // Only the host can attest handoff cleanup or a repository-identity admission.
+      if (!eventType || eventType.startsWith("legacy.case_handoff_") || eventType.startsWith(REPOSITORY_IDENTITY_EVENT_PREFIX)) return null;
       return {
         eventType: eventType.slice(0, 120),
         stream: event.stream,

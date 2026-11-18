@@ -99,6 +99,11 @@ export type PersistedRepositoryIdentityAdmission = {
   identity: string;
 };
 
+/** The host-owned run event that records an identity admission for the attempt that starts the provider. Its
+ * namespace is reserved: adapter-authored events with this prefix are dropped (heartbeat/run-output). */
+export const REPOSITORY_IDENTITY_EVENT_PREFIX = "workspace.repository_identity_";
+export const REPOSITORY_IDENTITY_ADMITTED_EVENT = `${REPOSITORY_IDENTITY_EVENT_PREFIX}admitted`;
+
 /** The run-log line for an identity admission: the two spellings compared and the owner admitted. */
 export function formatPersistedRepositoryIdentityAdmission(admission: PersistedRepositoryIdentityAdmission): string {
   return `Reused worktree source admitted by repository identity ${admission.identity}: recorded `
