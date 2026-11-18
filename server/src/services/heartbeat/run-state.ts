@@ -435,6 +435,16 @@ export type TaskSessionWriteGuard = {
   refuseNewer?: boolean;
 };
 
+/** The session fields an upsert replaced, so the same run can undo its own early publish (MER-2581). */
+export type TaskSessionPrior = {
+  present: boolean;
+  sessionParamsJson: Record<string, unknown> | null;
+  sessionDisplayId: string | null;
+  lastRunId: string | null;
+  lastError: string | null;
+  updatedAt: Date | null;
+};
+
 type SessionCompactionDecision = {
   rotate: boolean;
   reason: string | null;
@@ -1692,6 +1702,8 @@ export function createHeartbeatRunState(db: Db) {
     lastRunId: string | null;
     lastError: string | null;
     guard?: TaskSessionWriteGuard;
+    /** Filled with the row's session fields as they were before this write. */
+    capturePrior?: { prior?: TaskSessionPrior };
   }) {
     return db.transaction(async (tx) => {
       const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
@@ -1702,6 +1714,12 @@ export function createHeartbeatRunState(db: Db) {
     const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
     if (await taskSessionWriteRefused(tx as unknown as Db, input.lastRunId, existing ? [existing.lastRunId] : [], input.guard)) {
       return null;
+    }
+    if (input.capturePrior) {
+      input.capturePrior.prior = existing
+        ? { present: true, sessionParamsJson: existing.sessionParamsJson ?? null, sessionDisplayId: existing.sessionDisplayId,
+            lastRunId: existing.lastRunId, lastError: existing.lastError, updatedAt: existing.updatedAt }
+        : { present: false, sessionParamsJson: null, sessionDisplayId: null, lastRunId: null, lastError: null, updatedAt: null };
     }
     if (existing) {
       return tx

@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -741,6 +741,58 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect((await read(down.run.id)).status).toBe("succeeded");
   });
 
+  describe("a conflicting terminal writer wins after the early publish (MER-2581)", () => {
+    async function conflicted(f: Awaited<ReturnType<typeof fixture>>, between?: () => Promise<void>) {
+      const real = f.deps.setRunStatusIfRunning.getMockImplementation()!;
+      f.deps.setRunStatusIfRunning.mockImplementationOnce(async (...args) => {
+        await between?.();
+        await db.update(heartbeatRuns).set({ status: "failed", error: "reconciled elsewhere" }).where(eq(heartbeatRuns.id, f.run.id));
+        return real(...args);
+      });
+      await f.completion.completeRun(f.input);
+      expect((await read(f.run.id)).status).toBe("failed");
+      expect(f.deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
+    }
+    const prior = (f: Awaited<ReturnType<typeof fixture>>) => db.insert(agentTaskSessions).values({ companyId: f.run.companyId,
+      agentId: f.agent.id, adapterType: "process", taskKey: "completion-task", sessionParamsJson: { sessionId: "prior-session" },
+      sessionDisplayId: "prior-session", lastError: "earlier" }).returning().then(rows => rows[0]!);
+    const sessions = (f: Awaited<ReturnType<typeof fixture>>) => db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agent.id));
+
+    it("puts the prior session back after an early upsert", async () => {
+      const f = await fixture();
+      const before = await prior(f);
+      await conflicted(f, async () => expect((await sessions(f))[0]!.sessionDisplayId).toBe("provider-session"));
+      expect(f.deps.upsertTaskSession).toHaveBeenCalledOnce();
+      expect(await sessions(f)).toEqual([expect.objectContaining({ id: before.id, sessionDisplayId: "prior-session",
+        sessionParamsJson: { sessionId: "prior-session" }, lastRunId: null, lastError: "earlier" })]);
+    });
+
+    it("removes an early row when there was no prior session", async () => {
+      const f = await fixture();
+      await conflicted(f);
+      expect(await sessions(f)).toEqual([]);
+    });
+
+    it("never clears the prior session early, so a clear request leaves it intact", async () => {
+      const f = await fixture();
+      f.input.adapterResult.clearSession = true;
+      await prior(f);
+      await conflicted(f);
+      expect(f.deps.clearTaskSessions).not.toHaveBeenCalled();
+      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["prior-session"]);
+    });
+
+    it("leaves a row that something newer wrote meanwhile", async () => {
+      const f = await fixture();
+      await prior(f);
+      const [other] = await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id, status: "running", runtimeMode: "legacy" }).returning();
+      await conflicted(f, async () => {
+        await db.update(agentTaskSessions).set({ sessionDisplayId: "newer-session", lastRunId: other.id }).where(eq(agentTaskSessions.agentId, f.agent.id));
+      });
+      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["newer-session"]);
+    });
+  });
+
   it("keeps completion and session persistence moving after a response comment fails", async () => {
     const f = await fixture();
     f.input.adapterResult.resultJson = { finalResponseDisposition: "final", finalResponse: "Completed the work." };
@@ -763,7 +815,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     f.input.adapterResult.clearSession = true;
     await f.completion.completeRun(f.input);
     expect(f.deps.clearTaskSessions).toHaveBeenCalledOnce();
-    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id, guard: { requireRunning: true } });
+    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id, guard: { refuseNewer: true } });
     expect(f.deps.upsertTaskSession).not.toHaveBeenCalled();
   });
 
