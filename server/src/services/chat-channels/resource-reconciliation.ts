@@ -23,6 +23,17 @@ type EndpointRow = typeof chatEndpoints.$inferSelect;
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type InternalSetupState = ChatEndpointSetupState & { runtimeGeneration?: number };
 
+// MER-2063 (Vasco, MER-2578): a Telegram chat migration is permanent provider history. A later or late-arriving
+// membership/inventory refresh of either chat replaces the row's metadata with its own, which used to drop
+// `migratedTo`/`migratedFrom` without undoing the move. The /stop selector relies on that lineage to order a
+// pre-migration turn before a post-migration /stop, so keep the existing lineage keys unless the new metadata sets them.
+function metadataKeepingMigrationLineage(metadata: Record<string, unknown> | null | undefined) {
+  return sql`jsonb_strip_nulls(jsonb_build_object(
+    'migratedFrom', ${chatEndpointResources.metadata} -> 'migratedFrom',
+    'migratedTo', ${chatEndpointResources.metadata} -> 'migratedTo'
+  )) || ${JSON.stringify(metadata ?? {})}::jsonb`;
+}
+
 type ResourceReconciliationOptions = {
   endpointRecord: (endpointId: string) => Promise<{ endpoint: EndpointRow } | null>;
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
@@ -73,7 +84,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
           label: item.label,
           providerUrl: item.providerUrl ?? null,
           availability: "available",
-          metadata: item.metadata ?? {},
+          metadata: metadataKeepingMigrationLineage(item.metadata),
           updatedAt: new Date(),
         },
       })
@@ -468,7 +479,7 @@ export function createChatResourceReconciliation(db: Db, options: ResourceReconc
                       }
                     : {}),
                   ...(previousResource ? { executionDefaults: previousResource.executionDefaults } : {}),
-                  metadata: effect.metadata ?? {},
+                  metadata: metadataKeepingMigrationLineage(effect.metadata),
                   updatedAt: now,
                 },
               })
