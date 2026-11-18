@@ -188,7 +188,7 @@ describeEmbeddedPostgres("heartbeat publishes a run's task session before its is
   // `session-unarmed-<n>`, so an unexpected reset is visible.
   function scriptTurns(ids: Ids) {
     const calls: Call[] = [];
-    let armed: { gate?: Promise<void>; fresh: string } | null = null;
+    let armed: { gate?: Promise<void>; fresh: string; rotate?: boolean } | null = null;
     mockAdapterExecute.mockImplementation(async (ctx: unknown) => {
       const [running] = await db.select().from(heartbeatRuns).where(and(
         eq(heartbeatRuns.companyId, ids.companyId), eq(heartbeatRuns.status, "running")));
@@ -202,14 +202,14 @@ describeEmbeddedPostgres("heartbeat publishes a run's task session before its is
       // A disposed turn: waiting on the person, so Paperclip schedules no
       // disposition repair of its own between the scripted wakes.
       await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, ids.issueId));
-      const session = runtime?.sessionId ?? step.fresh;
+      const session = step.rotate ? step.fresh : runtime?.sessionId ?? step.fresh;
       return {
         exitCode: 0, signal: null, timedOut: false, errorMessage: null,
         summary: "Turn done.", provider: "test", model: "test-model",
         sessionId: session, sessionParams: { sessionId: session }, sessionDisplayId: session,
       } as never;
     });
-    return { calls, arm: (next: { gate?: Promise<void>; fresh: string }) => { armed = next; return calls.length; } };
+    return { calls, arm: (next: { gate?: Promise<void>; fresh: string; rotate?: boolean }) => { armed = next; return calls.length; } };
   }
 
   async function assign(ids: Ids) {
@@ -326,6 +326,36 @@ describeEmbeddedPostgres("heartbeat publishes a run's task session before its is
     expect(calls[1]!.runtime?.sessionId).toBe("session-new");
     expect(await savedSession(ids)).toBe("session-new");
   }, 60_000);
+
+  it("when another writer finishes the run first, the next wake is handed the session from before it", async () => {
+    const ids = await seed("Conflicting terminal writer");
+    const { calls, arm } = scriptTurns(ids);
+    const g = gate();
+    try {
+      arm({ fresh: "session-a" });
+      await assign(ids);
+      await settle(calls, 1);
+      expect(await savedSession(ids)).toBe("session-a");
+      // The next turn reports a new session, but a reconciler marks its run
+      // failed while it is still executing, so its own terminal write loses.
+      const lost = arm({ gate: g.promise, fresh: "session-lost", rotate: true });
+      await comment(ids);
+      expect(await waitForCondition(async () => calls.length === lost + 1, 30_000)).toBe(true);
+      const loser = calls[lost]!.runId!;
+      await db.update(heartbeatRuns).set({ status: "failed", error: "reconciled elsewhere", errorCode: "process_lost",
+        finishedAt: new Date() }).where(eq(heartbeatRuns.id, loser));
+      g.open();
+      await settle(calls, lost + 1);
+      const [loserRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, loser));
+      expect(loserRow?.error).toBe("reconciled elsewhere");                      // the conflicting writer won
+      expect(await savedSession(ids)).toBe("session-a");
+      const next = calls.length;
+      arm({ fresh: "session-unexpected" });
+      await comment(ids);
+      await settle(calls, next + 1);
+      expect(calls[next]!.runtime?.sessionId).toBe("session-a");                 // what its provider was handed
+    } finally { g.open(); }
+  }, 90_000);
 
   it("a model change resets once: the queued wake resumes, and a later real change still resets once", async () => {
     const ids = await seed("Model change", "model-a");

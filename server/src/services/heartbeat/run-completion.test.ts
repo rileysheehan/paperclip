@@ -701,7 +701,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     f.deps.setRunStatusIfRunning.mockRejectedValueOnce(writeError);
     await expect(f.completion.completeRun(f.input)).rejects.toBe(writeError);
     expect(f.input.onProviderTraceFinalized).toHaveBeenCalledOnce();
-    expect(f.deps.setRunStatusIfRunning).toHaveBeenCalledWith(f.run.id, "succeeded", expect.objectContaining({ stdoutExcerpt: "last provider output", logBytes: 99 }), expect.any(Object));
+    expect(f.deps.setRunStatusIfRunning).toHaveBeenCalledWith(f.run.id, "succeeded", expect.objectContaining({ stdoutExcerpt: "last provider output", logBytes: 99 }), expect.any(Object), { inTerminalWrite: expect.any(Function) });
   });
 
   it("keeps a failed trace finalization eligible for the executor's cleanup retry", async () => {
@@ -712,84 +712,107 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.input.onProviderTraceFinalized).not.toHaveBeenCalled();
   });
 
-  it("publishes the task session while the run is running, before its terminal status (MER-2581)", async () => {
-    const f = await fixture();
-    await f.completion.completeRun(f.input);
-    expect(f.deps.upsertTaskSession).toHaveBeenCalledOnce();
-    expect(f.deps.upsertTaskSession.mock.calls[0]![0]).toMatchObject({ lastRunId: f.run.id, guard: { requireRunning: true } });
-    expect(f.deps.upsertTaskSession.mock.invocationCallOrder[0]!)
-      .toBeLessThan(f.deps.setRunStatusIfRunning.mock.invocationCallOrder[0]!);
-    expect((await read(f.run.id)).status).toBe("succeeded");
-  });
-
-  it("retries a failed early publish before the terminal status (MER-2581)", async () => {
-    const once = await fixture();
-    once.deps.upsertTaskSession.mockRejectedValueOnce(new Error("transient"));
-    await once.completion.completeRun(once.input);
-    expect(once.deps.upsertTaskSession).toHaveBeenCalledTimes(2);
-    expect(once.deps.upsertTaskSession.mock.invocationCallOrder[1]!)
-      .toBeLessThan(once.deps.setRunStatusIfRunning.mock.invocationCallOrder[0]!);
-  });
-
-  it("falls back to a guarded late write when every early publish fails (MER-2581)", async () => {
-    const down = await fixture();
-    for (let i = 0; i < 3; i += 1) down.deps.upsertTaskSession.mockRejectedValueOnce(new Error("down"));
-    await down.completion.completeRun(down.input);
-    expect(down.deps.upsertTaskSession).toHaveBeenCalledTimes(4);
-    expect(down.deps.upsertTaskSession.mock.calls[3]![0]).toMatchObject({ guard: { refuseNewer: true } });
-    expect(down.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
-    expect((await read(down.run.id)).status).toBe("succeeded");
-  });
-
-  describe("a conflicting terminal writer wins after the early publish (MER-2581)", () => {
-    async function conflicted(f: Awaited<ReturnType<typeof fixture>>, between?: () => Promise<void>) {
-      const real = f.deps.setRunStatusIfRunning.getMockImplementation()!;
-      f.deps.setRunStatusIfRunning.mockImplementationOnce(async (...args) => {
-        await between?.();
-        await db.update(heartbeatRuns).set({ status: "failed", error: "reconciled elsewhere" }).where(eq(heartbeatRuns.id, f.run.id));
-        return real(...args);
-      });
-      await f.completion.completeRun(f.input);
-      expect((await read(f.run.id)).status).toBe("failed");
-      expect(f.deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
-    }
+  describe("the task session commits with the terminal status (MER-2581)", () => {
+    const sessions = (f: Awaited<ReturnType<typeof fixture>>) => db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agent.id));
     const prior = (f: Awaited<ReturnType<typeof fixture>>) => db.insert(agentTaskSessions).values({ companyId: f.run.companyId,
       agentId: f.agent.id, adapterType: "process", taskKey: "completion-task", sessionParamsJson: { sessionId: "prior-session" },
       sessionDisplayId: "prior-session", lastError: "earlier" }).returning().then(rows => rows[0]!);
-    const sessions = (f: Awaited<ReturnType<typeof fixture>>) => db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agent.id));
+    // A real database failure inside the write's savepoint, not a mock rejection.
+    const failInSavepoint = async (input: { tx?: { transaction: (fn: (tx: typeof db) => Promise<unknown>) => Promise<unknown> } }) => {
+      if (!input.tx) throw new Error("expected an in-transaction write");
+      return input.tx.transaction(async (tx) => tx.execute(sql`select 1 / 0`));
+    };
 
-    it("puts the prior session back after an early upsert", async () => {
+    it("writes the session inside the terminal write's transaction, invisible until both commit", async () => {
       const f = await fixture();
-      const before = await prior(f);
-      await conflicted(f, async () => expect((await sessions(f))[0]!.sessionDisplayId).toBe("provider-session"));
+      const real = f.deps.upsertTaskSession.getMockImplementation()!;
+      let seenDuring: { status: string; sessions: number } | null = null;
+      f.deps.upsertTaskSession.mockImplementationOnce(async (input) => {
+        const saved = await real(input);
+        // Another connection, mid-transaction: the run is still running and no session is visible.
+        seenDuring = { status: (await read(f.run.id)).status, sessions: (await sessions(f)).length };
+        return saved;
+      });
+      await f.completion.completeRun(f.input);
       expect(f.deps.upsertTaskSession).toHaveBeenCalledOnce();
-      expect(await sessions(f)).toEqual([expect.objectContaining({ id: before.id, sessionDisplayId: "prior-session",
-        sessionParamsJson: { sessionId: "prior-session" }, lastRunId: null, lastError: "earlier" })]);
+      expect(f.deps.upsertTaskSession.mock.calls[0]![0]).toMatchObject({ lastRunId: f.run.id, guard: { refuseNewer: true }, tx: expect.anything() });
+      expect(seenDuring).toEqual({ status: "running", sessions: 0 });
+      expect((await read(f.run.id)).status).toBe("succeeded");
+      expect((await sessions(f)).map(row => [row.sessionDisplayId, row.lastRunId])).toEqual([["provider-session", f.run.id]]);
     });
 
-    it("removes an early row when there was no prior session", async () => {
-      const f = await fixture();
-      await conflicted(f);
-      expect(await sessions(f)).toEqual([]);
-    });
-
-    it("never clears the prior session early, so a clear request leaves it intact", async () => {
+    it("clears inside the same transaction too", async () => {
       const f = await fixture();
       f.input.adapterResult.clearSession = true;
       await prior(f);
-      await conflicted(f);
-      expect(f.deps.clearTaskSessions).not.toHaveBeenCalled();
-      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["prior-session"]);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.clearTaskSessions).toHaveBeenCalledOnce();
+      expect(f.deps.clearTaskSessions.mock.calls[0]![2]).toMatchObject({ expectedRunId: f.run.id, tx: expect.anything() });
+      expect(await sessions(f)).toEqual([]);
     });
 
-    it("leaves a row that something newer wrote meanwhile", async () => {
+    it("retries a failed write in its own savepoint and keeps the terminal status", async () => {
       const f = await fixture();
-      await prior(f);
-      const [other] = await db.insert(heartbeatRuns).values({ companyId: f.run.companyId, agentId: f.agent.id, status: "running", runtimeMode: "legacy" }).returning();
-      await conflicted(f, async () => {
-        await db.update(agentTaskSessions).set({ sessionDisplayId: "newer-session", lastRunId: other.id }).where(eq(agentTaskSessions.agentId, f.agent.id));
+      f.deps.upsertTaskSession.mockImplementationOnce(failInSavepoint as never);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.upsertTaskSession).toHaveBeenCalledTimes(2);
+      expect(f.deps.upsertTaskSession.mock.calls[1]![0]).toMatchObject({ tx: expect.anything() });
+      expect((await read(f.run.id)).status).toBe("succeeded");
+      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["provider-session"]);
+    });
+
+    it("falls back to the guarded late write when every in-transaction attempt fails", async () => {
+      const f = await fixture();
+      for (let i = 0; i < 3; i += 1) f.deps.upsertTaskSession.mockImplementationOnce(failInSavepoint as never);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.upsertTaskSession).toHaveBeenCalledTimes(4);
+      expect(f.deps.upsertTaskSession.mock.calls[3]![0]).toMatchObject({ guard: { refuseNewer: true } });
+      expect(f.deps.upsertTaskSession.mock.calls[3]![0]).not.toHaveProperty("tx");
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
+      expect((await read(f.run.id)).status).toBe("succeeded");
+      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["provider-session"]);
+    });
+
+    describe("a conflicting terminal writer wins", () => {
+      // The conflicting status commits just before this run's compare-and-set. What any other connection sees at
+      // that moment is what a successor admitted then would be handed: it must be the session from before the run.
+      async function conflicted(f: Awaited<ReturnType<typeof fixture>>) {
+        const real = f.deps.setRunStatusIfRunning.getMockImplementation()!;
+        let seenAtConflict: Array<string | null> | null = null;
+        f.deps.setRunStatusIfRunning.mockImplementationOnce(async (...args) => {
+          await db.update(heartbeatRuns).set({ status: "failed", error: "reconciled elsewhere" }).where(eq(heartbeatRuns.id, f.run.id));
+          seenAtConflict = (await sessions(f)).map(row => row.sessionDisplayId);
+          return real(...args);
+        });
+        await f.completion.completeRun(f.input);
+        expect((await read(f.run.id)).status).toBe("failed");
+        expect(f.deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
+        return seenAtConflict;
+      }
+
+      it("never makes this run's session visible", async () => {
+        const f = await fixture();
+        const before = await prior(f);
+        expect(await conflicted(f)).toEqual(["prior-session"]);
+        expect(f.deps.upsertTaskSession).not.toHaveBeenCalled();
+        expect(await sessions(f)).toEqual([expect.objectContaining({ id: before.id, sessionDisplayId: "prior-session",
+          sessionParamsJson: { sessionId: "prior-session" }, lastRunId: null, lastError: "earlier" })]);
       });
-      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["newer-session"]);
+
+      it("writes no row when there was no prior session", async () => {
+        const f = await fixture();
+        expect(await conflicted(f)).toEqual([]);
+        expect(await sessions(f)).toEqual([]);
+      });
+
+      it("never clears the prior session", async () => {
+        const f = await fixture();
+        f.input.adapterResult.clearSession = true;
+        await prior(f);
+        expect(await conflicted(f)).toEqual(["prior-session"]);
+        expect(f.deps.clearTaskSessions).not.toHaveBeenCalled();
+        expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["prior-session"]);
+      });
     });
   });
 
@@ -815,7 +838,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     f.input.adapterResult.clearSession = true;
     await f.completion.completeRun(f.input);
     expect(f.deps.clearTaskSessions).toHaveBeenCalledOnce();
-    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id, guard: { refuseNewer: true } });
+    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id, guard: { refuseNewer: true }, tx: expect.anything() });
     expect(f.deps.upsertTaskSession).not.toHaveBeenCalled();
   });
 

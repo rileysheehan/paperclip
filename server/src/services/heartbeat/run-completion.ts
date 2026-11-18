@@ -19,7 +19,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailab
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
-import { type RunSessionOutcome, type TaskSessionWriteGuard, type TaskSessionPrior, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
+import { type RunSessionOutcome, type TaskSessionWriteGuard, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
@@ -32,7 +32,7 @@ import { isConversation, settleConversationTurn } from "../agent-conversations.j
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
 import { isWorkspaceGitScanError } from "../workspace-git-operation-scheduler.js";
 import { and, eq, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
@@ -499,41 +499,39 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               "adapter_failed")
             : null;
 
-    // MER-2581: the run's task session is published while the run is still
-    // `running`, before its terminal status. From that terminal write on, the
-    // issue's next wake can start: a deferred wake is promoted at release, and a
-    // wake that arrives after the terminal write treats this run's lock as
-    // stale. Either one must read the session (and configuration metadata) this
-    // run produced, not the row from before it.
-    // Only a session is published early. A clear stays at the old, late point:
-    // undoing an early delete after a lost terminal write could bring back a
-    // session someone reset meanwhile. And if every early attempt fails, the
-    // next wake may still start fresh (degraded continuity, logged), because the
-    // terminal write opens its admission before the late write lands.
+    // MER-2581: the run's task session (or its clear) is written in the same
+    // transaction as its terminal status. From that commit on, the issue's next
+    // wake can start: a deferred wake is promoted at release, and a wake that
+    // arrives after the terminal write treats this run's lock as stale. Either
+    // one must read the session (and configuration metadata) this run produced.
+    // If the terminal write loses to another writer, nothing is written, as
+    // before. If every in-transaction attempt fails, the late guarded write
+    // still runs, but the next wake may already have started fresh (degraded
+    // continuity, logged).
     let taskSessionPublished = false;
-    const earlyPublish: { prior?: TaskSessionPrior } = {};
-    async function publishTaskSession(sessionRun: Run, guard: TaskSessionWriteGuard) {
-      if (!taskKey) return true;
+    async function publishTaskSession(sessionRun: Run, guard: TaskSessionWriteGuard, tx?: Db) {
+      if (!taskKey) return;
       if (nativeTaskSessionPublicationHandled(sessionRun.runnerProfileJson, {
         runId: sessionRun.id,
         companyId: sessionRun.companyId,
         agentId: agent.id,
         taskKey,
         adapterType: agent.adapterType,
-      })) return true;
+      })) return;
       if (
         adapterResult.clearSession ||
         (!nextSessionState.params && !nextSessionState.displayId)
       ) {
-        if (guard.requireRunning) return false;   // a clear is written late, as before
-        return (await clearTaskSessions(agent.companyId, agent.id, {
+        await clearTaskSessions(agent.companyId, agent.id, {
           taskKey,
           adapterType: agent.adapterType,
           expectedRunId: sessionRun.id,
           guard,
-        })) !== null;
+          ...(tx ? { tx } : {}),
+        });
+        return;
       }
-      return (await upsertTaskSession({
+      await upsertTaskSession({
         companyId: agent.companyId,
         agentId: agent.id,
         adapterType: agent.adapterType,
@@ -547,35 +545,25 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         lastRunId: sessionRun.id,
         lastError: runErrorMessage,
         guard,
-        ...(guard.requireRunning ? { capturePrior: earlyPublish } : {}),
-      })) !== null;
+        ...(tx ? { tx } : {}),
+      });
     }
 
-    // The terminal write lost to a conflicting writer, so the old path would
-    // have written no session at all: put back the row from before this run,
-    // unless something newer has written it since.
-    async function revertEarlyPublish() {
-      const prior = earlyPublish.prior;
-      if (!prior || !taskKey) return;
-      await db.transaction(async (tx) => {
-        await tx.select({ id: issues.id }).from(issues)
-          .where(and(sql`${issues.id}::text = ${taskKey}`, eq(issues.companyId, agent.companyId))).for("update");
-        const [current] = await tx.select().from(agentTaskSessions).where(and(
-          eq(agentTaskSessions.companyId, agent.companyId), eq(agentTaskSessions.agentId, agent.id),
-          eq(agentTaskSessions.adapterType, agent.adapterType), eq(agentTaskSessions.taskKey, taskKey)));
-        if (!current || current.lastRunId !== run.id) return;
-        if (!prior.present) {
-          await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.id, current.id));
+    async function publishInTerminalWrite(tx: Db, terminalRun: Run) {
+      for (let attempt = 1; attempt <= TASK_SESSION_PUBLISH_ATTEMPTS; attempt += 1) {
+        try {
+          // Each write is its own savepoint: a failure rolls back only itself.
+          await publishTaskSession(terminalRun, { refuseNewer: true }, tx);
+          taskSessionPublished = true;
           return;
+        } catch (err) {
+          logger.warn({ err, runId: run.id, attempt }, "failed to write task session with the terminal status");
         }
-        await tx.update(agentTaskSessions).set({
-          sessionParamsJson: prior.sessionParamsJson,
-          sessionDisplayId: prior.sessionDisplayId,
-          lastRunId: prior.lastRunId,
-          lastError: prior.lastError,
-          updatedAt: prior.updatedAt ?? new Date(),
-        }).where(eq(agentTaskSessions.id, current.id));
-      });
+      }
+      logger.error(
+        { runId: run.id, taskKey },
+        "task session not written with the terminal status; the issue's next wake may start fresh",
+      );
     }
 
     async function persistSessionState(finalizedRun: Run) {
@@ -587,9 +575,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         normalizedUsage,
       );
       if (taskSessionPublished) return;
-      // Late write: the run left `running` before publishing (a Stop or a
-      // reconciler won), or every early attempt failed. The issue may already
-      // be released, so never undo a newer run's session.
+      // Late write, as before: another path wrote the same terminal status
+      // (Stop, native reconciliation), the run is not legacy, or every
+      // in-transaction attempt failed. The issue may already be released, so
+      // never undo a newer run's session.
       await publishTaskSession(finalizedRun, { refuseNewer: true });
       taskSessionPublished = true;
     }
@@ -734,35 +723,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     };
-    for (let attempt = 1; attempt <= TASK_SESSION_PUBLISH_ATTEMPTS && !taskSessionPublished; attempt += 1) {
-      try {
-        // The current row, not the run as it started: a native run records its
-        // own task-session publication on it while running, and then this
-        // publish must not write (or resurrect an operator-cleared) session.
-        const current = await getRun(run.id);
-        if (!current || current.status !== "running") break;   // left `running`: write late
-        if (!(await publishTaskSession(current, { requireRunning: true }))) break;
-        taskSessionPublished = true;
-      } catch (err) {
-        logger.warn(
-          { err, runId: run.id, attempt },
-          "failed to publish task session before the terminal status write",
-        );
-        if (attempt < TASK_SESSION_PUBLISH_ATTEMPTS) {
-          await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
-        } else {
-          logger.error(
-            { err, runId: run.id, taskKey },
-            "task session not published before the terminal status write; the issue's next wake may start fresh",
-          );
-        }
-      }
-    }
     const persistedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(
       run.id,
       status,
       finalRunPatch,
       { adapterErrorMeta: adapterResult.errorMeta, secretValues: readFailureReportSecrets() },
+      { inTerminalWrite: publishInTerminalWrite },
     ));
     let persistedRun: typeof heartbeatRuns.$inferSelect | null =
       persistedRunWrite.run;
@@ -815,9 +781,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           },
           "skipping late run finalization because the run already left running state",
         );
-        await revertEarlyPublish().catch((err) => {
-          logger.error({ err, runId: run.id }, "failed to restore the task session after a lost terminal write");
-        });
         return;
       }
     }

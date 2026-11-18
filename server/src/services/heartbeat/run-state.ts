@@ -424,25 +424,12 @@ export type UsageTotals = {
 
 /**
  * Conditions on a run's own task-session write (MER-2581).
- * - `requireRunning`: write only while the run is still `running`, so a run can publish its session before its
- *   terminal status makes the issue's next wake eligible; a run that already left `running` writes later instead.
  * - `refuseNewer`: never replace or delete a row that a newer run on the same task has already written, so a late
  *   write after the issue was released cannot undo the successor's session.
- * Both are decided inside the write's transaction, after the issue row lock every task-session write takes.
+ * Decided inside the write's transaction, after the issue row lock every task-session write takes.
  */
 export type TaskSessionWriteGuard = {
-  requireRunning?: boolean;
   refuseNewer?: boolean;
-};
-
-/** The session fields an upsert replaced, so the same run can undo its own early publish (MER-2581). */
-export type TaskSessionPrior = {
-  present: boolean;
-  sessionParamsJson: Record<string, unknown> | null;
-  sessionDisplayId: string | null;
-  lastRunId: string | null;
-  lastError: string | null;
-  updatedAt: Date | null;
 };
 
 type SessionCompactionDecision = {
@@ -1679,11 +1666,10 @@ export function createHeartbeatRunState(db: Db) {
     if (!guard || !runId) return false;
     const others = [...new Set(existingLastRunIds.filter((id): id is string => Boolean(id) && id !== runId))];
     const rows = await tx
-      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt })
+      .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
       .from(heartbeatRuns)
       .where(inArray(heartbeatRuns.id, [runId, ...others]));
     const own = rows.find((row) => row.id === runId);
-    if (guard.requireRunning && own?.status !== "running") return true;
     if (guard.refuseNewer && own) {
       const ownAt = own.createdAt.getTime();
       return rows.some((row) => row.id !== runId &&
@@ -1702,10 +1688,10 @@ export function createHeartbeatRunState(db: Db) {
     lastRunId: string | null;
     lastError: string | null;
     guard?: TaskSessionWriteGuard;
-    /** Filled with the row's session fields as they were before this write. */
-    capturePrior?: { prior?: TaskSessionPrior };
+    /** Write inside this transaction (as a savepoint), e.g. the run's own terminal status write (MER-2581). */
+    tx?: Db;
   }) {
-    return db.transaction(async (tx) => {
+    return (input.tx ?? db).transaction(async (tx) => {
       const [issue] = await tx.select().from(issues).where(and(sql`${issues.id}::text = ${input.taskKey}`, eq(issues.companyId, input.companyId))).for("update");
       if (isConversation(issue)) {
         const [run] = input.lastRunId ? await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.lastRunId)) : [];
@@ -1714,12 +1700,6 @@ export function createHeartbeatRunState(db: Db) {
     const existing = await tx.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType), eq(agentTaskSessions.taskKey, input.taskKey))).then((rows) => rows[0] ?? null);
     if (await taskSessionWriteRefused(tx as unknown as Db, input.lastRunId, existing ? [existing.lastRunId] : [], input.guard)) {
       return null;
-    }
-    if (input.capturePrior) {
-      input.capturePrior.prior = existing
-        ? { present: true, sessionParamsJson: existing.sessionParamsJson ?? null, sessionDisplayId: existing.sessionDisplayId,
-            lastRunId: existing.lastRunId, lastError: existing.lastError, updatedAt: existing.updatedAt }
-        : { present: false, sessionParamsJson: null, sessionDisplayId: null, lastRunId: null, lastError: null, updatedAt: null };
     }
     if (existing) {
       return tx
@@ -1762,6 +1742,8 @@ export function createHeartbeatRunState(db: Db) {
       expectedRunId?: string;
       includeIssueAliases?: boolean;
       guard?: TaskSessionWriteGuard;
+      /** Clear inside this transaction (as a savepoint), e.g. the run's own terminal status write (MER-2581). */
+      tx?: Db;
     },
   ): Promise<number | null> {
     const conditions = [
@@ -1798,7 +1780,7 @@ export function createHeartbeatRunState(db: Db) {
       conditions.push(eq(agentTaskSessions.adapterType, opts.adapterType));
     }
 
-    return db.transaction(async (tx) => {
+    return (opts?.tx ?? db).transaction(async (tx) => {
       if (opts?.taskKey && opts.expectedRunId) {
         const [issue] = await tx.select().from(issues).where(sql`${issues.id}::text = ${opts.taskKey}`).for("update");
         if (isConversation(issue)) {

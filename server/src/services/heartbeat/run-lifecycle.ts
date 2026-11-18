@@ -1091,6 +1091,16 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return recordHeartbeatRunRuntimeProgress(currentRun, update, issueId);
   }
 
+  /**
+   * `inTerminalWrite` runs inside a legacy run's terminal status transaction, only when that write won. It must not
+   * throw, and must keep each database step in its own savepoint (`tx.transaction`) so its failure cannot undo the
+   * terminal status.
+   */
+  type TerminalWriteOptions = {
+    setupFailure?: true;
+    inTerminalWrite?: (tx: Db, run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
+  };
+
   async function writeRunStatus<T>(status: string, previous: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "runtimeMode" | "nativeIssueId" | "issueId" | "contextSnapshot" | "scheduledRetryReason"> | null,
     write: (tx: Db) => Promise<T>) {
     const companyId = previous?.companyId;
@@ -1203,7 +1213,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     status: string,
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
-    options?: { setupFailure: true },
+    options?: TerminalWriteOptions,
   ) {
     return setRunStatusFromLive(runId, status, ["running"], patch, failureReport, undefined, options);
   }
@@ -1220,7 +1230,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     patch?: Partial<typeof heartbeatRuns.$inferInsert>,
     failureReport?: RunFailureReportOptions,
     cancellationCondition?: ReturnType<typeof nativeRetryCancellationCommitCondition>,
-    options?: { setupFailure: true },
+    options?: TerminalWriteOptions,
   ) {
     // fromStatuses can name a terminal status as its own source (for example,
     // an idempotent "still failed" patch), so the write below is not always a
@@ -1273,17 +1283,24 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
             eq(nativeRunFinalizations.issueId, previousStatus.nativeIssueId)))
           .for("update");
       }
-      return previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)
-        ? terminalizeLegacyExecution({
-            db: writer,
-            run: previousStatus,
-            status,
-            patch,
-            fromStatuses,
-            reconcileIfNeeded: true,
-            writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
-          })
-        : writer
+      if (previousStatus && previousStatus.runtimeMode === "legacy" && isHeartbeatRunTerminalStatus(status)) {
+        const terminal = await terminalizeLegacyExecution({
+          db: writer,
+          run: previousStatus,
+          status,
+          patch,
+          fromStatuses,
+          reconcileIfNeeded: true,
+          writeConditions: [nativeRunnerOwnershipNotHeldCondition(), ...(cancellationCondition ? [cancellationCondition] : [])],
+        });
+        // MER-2581: in the same transaction as the terminal status, after the
+        // issue row lock terminalization took first. A same-issue wake can start
+        // from this commit on (a late arrival sees the lock holder terminal), so
+        // what it must read commits with it, or not at all if this write lost.
+        if (terminal && options?.inTerminalWrite) await options.inTerminalWrite(writer, terminal);
+        return terminal;
+      }
+      return writer
             .update(heartbeatRuns)
             .set({
               status,

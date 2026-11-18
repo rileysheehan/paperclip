@@ -542,26 +542,35 @@ describePostgres("heartbeat run state database wiring", () => {
     expect(retained.sessionDisplayId).toBe("retained");
   });
 
-  it("publishes a run's task session early only while the run is running (MER-2581)", async () => {
+  it("writes a task session inside a caller's transaction, as a savepoint (MER-2581)", async () => {
     const { companyId, agent, issue, state } = await fixture();
     const [run] = await db.insert(heartbeatRuns).values({
       companyId, agentId: agent.id, invocationSource: "assignment", status: "running",
     }).returning();
     const input = {
       companyId, agentId: agent.id, adapterType: agent.adapterType, taskKey: issue.id,
-      sessionParamsJson: { sessionId: "early" }, sessionDisplayId: "early", lastRunId: run.id, lastError: null,
-      guard: { requireRunning: true },
+      sessionParamsJson: { sessionId: "in-tx" }, sessionDisplayId: "in-tx", lastRunId: run.id, lastError: null,
     };
-    expect((await state.upsertTaskSession(input))?.sessionDisplayId).toBe("early");
-    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
-    expect(await state.upsertTaskSession({ ...input, sessionDisplayId: "too-late" })).toBeNull();
-    expect(await state.clearTaskSessions(companyId, agent.id, {
-      taskKey: issue.id, expectedRunId: run.id, guard: { requireRunning: true },
-    })).toBeNull();
-    const rows = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id));
-    expect(rows.map((row) => row.sessionDisplayId)).toEqual(["early"]);
-    // Unguarded writes keep their old behaviour.
-    expect((await state.upsertTaskSession({ ...input, guard: undefined, sessionDisplayId: "plain" }))?.sessionDisplayId).toBe("plain");
+    const visible = () => db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id))
+      .then((rows) => rows.map((row) => row.sessionDisplayId));
+    // Rolled back with the caller's transaction.
+    await expect(db.transaction(async (tx) => {
+      await state.upsertTaskSession({ ...input, tx: tx as never });
+      throw new Error("caller rolls back");
+    })).rejects.toThrow("caller rolls back");
+    expect(await visible()).toEqual([]);
+    // A failure inside its savepoint leaves the caller's transaction usable; both commit together.
+    await db.transaction(async (tx) => {
+      await expect(tx.transaction(async (sp) => sp.execute(sql`select 1 / 0`))).rejects.toThrow();
+      expect((await state.upsertTaskSession({ ...input, tx: tx as never }))?.sessionDisplayId).toBe("in-tx");
+      expect(await visible()).toEqual([]);
+    });
+    expect(await visible()).toEqual(["in-tx"]);
+    await db.transaction(async (tx) => {
+      expect(await state.clearTaskSessions(companyId, agent.id, { taskKey: issue.id, expectedRunId: run.id, tx: tx as never })).toBe(1);
+      expect(await visible()).toEqual(["in-tx"]);
+    });
+    expect(await visible()).toEqual([]);
   });
 
   it("never lets a late write replace or clear a newer run's task session (MER-2581)", async () => {
