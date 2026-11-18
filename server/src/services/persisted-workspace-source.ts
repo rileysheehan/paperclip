@@ -80,14 +80,30 @@ export function persistedRepositoryIdentity(value: string): string | null {
   return null;
 }
 
-/** The stored origin names the recorded repository: the same text, as before, or the same GitHub
- * repository in another of GitHub's spellings. A missing or ambiguous origin never matches. */
-function originMatchesRecordedRepository(origin: string | null, recorded: string): boolean {
-  if (origin === null) return false;
+/** How the stored origin names the recorded repository: the same text, as before (`exact`), or the same
+ * GitHub repository in another of GitHub's spellings (`identity`). A missing or ambiguous origin never matches. */
+function originMatchesRecordedRepository(origin: string | null, recorded: string): "exact" | "identity" | null {
+  if (origin === null) return null;
   const expected = recorded.trim();
-  if (origin === expected) return true;
+  if (origin === expected) return "exact";
   const identity = persistedRepositoryIdentity(origin);
-  return identity !== null && identity === persistedRepositoryIdentity(expected);
+  return identity !== null && identity === persistedRepositoryIdentity(expected) ? "identity" : null;
+}
+
+/** A reused source admitted only because its stored origin is another GitHub spelling of the recorded
+ * repository. Both spellings have an identity, so neither can carry credentials, a query or a fragment. */
+export type PersistedRepositoryIdentityAdmission = {
+  owner: string;
+  recorded: string;
+  origin: string;
+  identity: string;
+};
+
+/** The run-log line for an identity admission: the two spellings compared and the owner admitted. */
+export function formatPersistedRepositoryIdentityAdmission(admission: PersistedRepositoryIdentityAdmission): string {
+  return `Reused worktree source admitted by repository identity ${admission.identity}: recorded `
+    + `${JSON.stringify(admission.recorded)}, owner origin ${JSON.stringify(admission.origin)}, `
+    + `owner ${JSON.stringify(admission.owner)}.`;
 }
 
 async function gitDirectory(cwd: string, flag: "--absolute-git-dir" | "--git-common-dir"): Promise<string | null> {
@@ -148,8 +164,17 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   candidateBaseCwds: string[];
   managedSourceRoot: string;
   materializeOriginalRepository?: () => Promise<string>;
+  /** Called once, just before returning, when the returned owner was admitted by identity rather than exact text. */
+  onRepositoryIdentityAdmission?: (admission: PersistedRepositoryIdentityAdmission) => void;
 }): Promise<string> {
   const workspace = input.workspace;
+  const admit = (owner: string, origin: string | null, match: "exact" | "identity" | null): string => {
+    if (match === "identity" && origin !== null && workspace.repoUrl) {
+      input.onRepositoryIdentityAdmission?.({ owner, recorded: workspace.repoUrl.trim(), origin,
+        identity: persistedRepositoryIdentity(origin)! });
+    }
+    return owner;
+  };
   if (workspace.companyId !== input.companyId || workspace.projectId !== input.projectId) {
     fail(workspace, "source_scope_mismatch");
   }
@@ -203,11 +228,13 @@ export async function resolvePersistedGitWorkspaceSource(input: {
       const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: existing, repoRoot: owner, expectedBranchName: null });
       if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
       if (!inspection.valid || !await hasLinkedWorktreeStorage(existing, owner)) continue;
-      if (workspace.repoUrl && !originMatchesRecordedRepository(await readOrigin(owner), workspace.repoUrl)) {
+      const origin = workspace.repoUrl ? await readOrigin(owner) : null;
+      const match = workspace.repoUrl ? originMatchesRecordedRepository(origin, workspace.repoUrl) : "exact";
+      if (!match) {
         repositoryMismatch = true;
         continue;
       }
-      return owner;
+      return admit(owner, origin, match);
     }
     if (failedInspection) failInspection(workspace, failedInspection);
     fail(workspace, repositoryMismatch ? "source_repository_mismatch" : "source_registration_unproven");
@@ -221,9 +248,11 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   // primary is never a fallback for a missing historical worktree.
   let failedInspection: ManagedGitInspectionDiagnostic | null = null;
   for (const candidate of knownRoots) {
-    if (workspace.repoUrl && !originMatchesRecordedRepository(await readOrigin(candidate), workspace.repoUrl)) continue;
+    const origin = await readOrigin(candidate);
+    const match = originMatchesRecordedRepository(origin, workspace.repoUrl!);
+    if (!match) continue;
     const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: candidate, repoRoot: candidate, expectedBranchName: null });
-    if (inspection.valid) return candidate;
+    if (inspection.valid) return admit(candidate, origin, match);
     if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
   }
   if (failedInspection) failInspection(workspace, failedInspection);
@@ -234,7 +263,11 @@ export async function resolvePersistedGitWorkspaceSource(input: {
     const materialized = await input.materializeOriginalRepository();
     const owner = await canonicalDirectory(materialized);
     const expectedRoots = await roots();
-    if (owner && expectedRoots.has(owner) && originMatchesRecordedRepository(await readOrigin(owner), workspace.repoUrl)) return owner;
+    if (owner && expectedRoots.has(owner)) {
+      const origin = await readOrigin(owner);
+      const match = originMatchesRecordedRepository(origin, workspace.repoUrl);
+      if (match) return admit(owner, origin, match);
+    }
   }
   fail(workspace, "source_repository_unavailable");
 }

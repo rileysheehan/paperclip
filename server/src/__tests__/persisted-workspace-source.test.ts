@@ -4,7 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { persistedRepositoryIdentity, resolvePersistedGitWorkspaceSource } from "../services/persisted-workspace-source.js";
+import { formatPersistedRepositoryIdentityAdmission, persistedRepositoryIdentity, resolvePersistedGitWorkspaceSource,
+  type PersistedRepositoryIdentityAdmission } from "../services/persisted-workspace-source.js";
 
 const exec = promisify(execFile);
 const roots: string[] = [];
@@ -302,6 +303,11 @@ describe("persisted Git workspace source", () => {
       return { ...setup, workspace, input: { ...setup.input, workspace } };
     }
     const setOrigin = (repo: string, url: string) => exec("git", ["-C", repo, "remote", "set-url", "origin", url]);
+    /** The input with an admission recorder: what the run log will say this resolution compared. */
+    function recording<T extends object>(input: T) {
+      const admissions: PersistedRepositoryIdentityAdmission[] = [];
+      return { admissions, input: { ...input, onRepositoryIdentityAdmission: (a: PersistedRepositoryIdentityAdmission) => admissions.push(a) } };
+    }
 
     it.each([
       "git@github.com:owner/original.git",
@@ -379,8 +385,17 @@ describe("persisted Git workspace source", () => {
     it("still trims the recorded URL for the exact-text match, as before", async () => {
       const { original, input } = await hosted();
       await setOrigin(original, "https://example.invalid/owner/original");
-      expect(await resolvePersistedGitWorkspaceSource({ ...input,
-        workspace: { ...input.workspace, repoUrl: "https://example.invalid/owner/original \n" } })).toBe(original);
+      const run = recording({ ...input, workspace: { ...input.workspace, repoUrl: "https://example.invalid/owner/original \n" } });
+      expect(await resolvePersistedGitWorkspaceSource(run.input)).toBe(original);
+      expect(run.admissions).toEqual([]);
+    });
+
+    it("records no identity admission for an exact-text match on GitHub either", async () => {
+      const { original, input } = await hosted();
+      await setOrigin(original, recorded);
+      const run = recording(input);
+      expect(await resolvePersistedGitWorkspaceSource(run.input)).toBe(original);
+      expect(run.admissions).toEqual([]);
     });
 
     it("keeps exact text on another host: an SSH origin does not match its HTTPS record there", async () => {
@@ -401,15 +416,25 @@ describe("persisted Git workspace source", () => {
     it("reuses a worktree whose owner was cloned over SSH for a workspace recorded over HTTPS", async () => {
       const { original, worktree, input } = await hosted();
       await setOrigin(original, "git@github.com:owner/original.git");
-      expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+      const run = recording(input);
+      expect(await resolvePersistedGitWorkspaceSource(run.input)).toBe(original);
       expect(await fs.readFile(path.join(worktree, "retained.txt"), "utf8")).toBe("keep this work\n");
+      expect(run.admissions).toEqual([{ owner: original, recorded, origin: "git@github.com:owner/original.git", identity }]);
     });
 
     it("reuses a worktree recorded with the SSH spelling whose owner now stores HTTPS", async () => {
       const { original, input } = await hosted();
       await setOrigin(original, recorded);
-      expect(await resolvePersistedGitWorkspaceSource({ ...input,
-        workspace: { ...input.workspace, repoUrl: "git@github.com:owner/original.git" } })).toBe(original);
+      const run = recording({ ...input, workspace: { ...input.workspace, repoUrl: " git@github.com:owner/original.git\n" } });
+      expect(await resolvePersistedGitWorkspaceSource(run.input)).toBe(original);
+      expect(run.admissions).toEqual([{ owner: original, recorded: "git@github.com:owner/original.git", origin: recorded, identity }]);
+    });
+
+    it("writes the admission as one run-log line naming both spellings and the owner", () => {
+      expect(formatPersistedRepositoryIdentityAdmission({ owner: "/srv/original", recorded,
+        origin: "git@github.com:owner/original.git", identity })).toBe(
+        'Reused worktree source admitted by repository identity github.com/owner/original: recorded '
+        + '"https://github.com/owner/original", owner origin "git@github.com:owner/original.git", owner "/srv/original".');
     });
 
     it.each([
@@ -423,9 +448,11 @@ describe("persisted Git workspace source", () => {
     ])("still refuses reuse when the SSH origin is %s", async origin => {
       const { original, input } = await hosted();
       await setOrigin(original, origin);
-      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
+      const run = recording(input);
+      await expect(resolvePersistedGitWorkspaceSource(run.input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
         reasonCode: "source_repository_mismatch",
       } } });
+      expect(run.admissions).toEqual([]);
     });
 
     it("still refuses two origin URLs even when both name the recorded repository", async () => {
@@ -451,7 +478,9 @@ describe("persisted Git workspace source", () => {
       await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
       await setOrigin(original, "git@github.com:owner/original.git");
       await setOrigin(replacement, "git@github.com:owner/replacement.git");
-      expect(await resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement, original] })).toBe(original);
+      const run = recording({ ...input, candidateBaseCwds: [replacement, original] });
+      expect(await resolvePersistedGitWorkspaceSource(run.input)).toBe(original);
+      expect(run.admissions).toEqual([{ owner: original, recorded, origin: "git@github.com:owner/original.git", identity }]);
       await expect(resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement] })).rejects.toMatchObject({
         resultJson: { workspaceValidation: { reasonCode: "source_repository_unavailable" } },
       });
@@ -467,12 +496,14 @@ describe("persisted Git workspace source", () => {
           await setOrigin(restored, origin);
           return restored;
         });
-        const result = resolvePersistedGitWorkspaceSource({ ...input,
+        const run = recording({ ...input,
           workspace: { ...input.workspace, cwd: missingWorktree, providerRef: missingWorktree },
           candidateBaseCwds: [restored], materializeOriginalRepository,
         });
+        const result = resolvePersistedGitWorkspaceSource(run.input);
         if (admitted) expect(await result).toBe(restored);
         else await expect(result).rejects.toMatchObject({ resultJson: { workspaceValidation: { reasonCode: "source_repository_unavailable" } } });
+        expect(run.admissions).toEqual(admitted ? [{ owner: restored, recorded, origin, identity }] : []);
         expect(materializeOriginalRepository).toHaveBeenCalledTimes(1);
       }
     });

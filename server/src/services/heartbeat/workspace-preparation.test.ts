@@ -2517,6 +2517,28 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     expect(await readFile(join(next.executionWorkspace.cwd, repository.relativePath, "README.md"), "utf8")).toBe("source content\n");
   });
 
+  it.each([
+    { origin: "git@github.com:owner/original.git", admitted: true },
+    { origin: "https://github.com/owner/original", admitted: false },
+  ])("records in the reused run's workspace warnings when its source was admitted by repository identity ($origin)", async ({ origin, admitted }) => {
+    const { input, source } = await fixture(true);
+    const first = await prepareHeartbeatWorkspace(db, input);
+    const recorded = "https://github.com/owner/original";
+    await db.update(executionWorkspaces).set({ repoUrl: recorded })
+      .where(eq(executionWorkspaces.id, first.persistedExecutionWorkspace!.id));
+    await execFile("git", ["-C", source, "remote", "add", "origin", origin]);
+    const [stored] = await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, first.persistedExecutionWorkspace!.id));
+    await reuse(input, toExecutionWorkspace(stored));
+    const next = await prepareHeartbeatWorkspace(db, input);
+    expect(next.persistedExecutionWorkspace!.id).toBe(first.persistedExecutionWorkspace!.id);
+    expect(next.executionWorkspace.cwd).toBe(first.executionWorkspace.cwd);
+    const line = `Reused worktree source admitted by repository identity github.com/owner/original: recorded ${JSON.stringify(recorded)}, `
+      + `owner origin ${JSON.stringify(origin)}, owner ${JSON.stringify(await realpath(source))}.`;
+    if (admitted) expect(next.resolvedWorkspace.warnings).toContain(line);
+    else expect(next.resolvedWorkspace.warnings.filter(w => w.includes("admitted by repository identity"))).toEqual([]);
+  });
+
   it("creates a real isolated worktree and reuses its recorded workspace", async () => {
     const { input, source, issue } = await fixture(true);
     const first = await prepareHeartbeatWorkspace(db, input);
