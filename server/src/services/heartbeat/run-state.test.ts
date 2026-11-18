@@ -541,4 +541,57 @@ describePostgres("heartbeat run state database wiring", () => {
     const [retained] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, saved!.id));
     expect(retained.sessionDisplayId).toBe("retained");
   });
+
+  it("publishes a run's task session early only while the run is running (MER-2581)", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, invocationSource: "assignment", status: "running",
+    }).returning();
+    const input = {
+      companyId, agentId: agent.id, adapterType: agent.adapterType, taskKey: issue.id,
+      sessionParamsJson: { sessionId: "early" }, sessionDisplayId: "early", lastRunId: run.id, lastError: null,
+      guard: { requireRunning: true },
+    };
+    expect((await state.upsertTaskSession(input))?.sessionDisplayId).toBe("early");
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+    expect(await state.upsertTaskSession({ ...input, sessionDisplayId: "too-late" })).toBeNull();
+    expect(await state.clearTaskSessions(companyId, agent.id, {
+      taskKey: issue.id, expectedRunId: run.id, guard: { requireRunning: true },
+    })).toBeNull();
+    const rows = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id));
+    expect(rows.map((row) => row.sessionDisplayId)).toEqual(["early"]);
+    // Unguarded writes keep their old behaviour.
+    expect((await state.upsertTaskSession({ ...input, guard: undefined, sessionDisplayId: "plain" }))?.sessionDisplayId).toBe("plain");
+  });
+
+  it("never lets a late write replace or clear a newer run's task session (MER-2581)", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const [older] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, invocationSource: "assignment", status: "succeeded",
+      createdAt: new Date("2026-11-18T19:25:00Z"),
+    }).returning();
+    const [newer] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, invocationSource: "assignment", status: "succeeded",
+      createdAt: new Date("2026-11-18T19:29:38Z"),
+    }).returning();
+    const base = { companyId, agentId: agent.id, adapterType: agent.adapterType, taskKey: issue.id, lastError: null };
+    await state.upsertTaskSession({ ...base, sessionParamsJson: { sessionId: "newer" }, sessionDisplayId: "newer", lastRunId: newer.id });
+    const late = { ...base, sessionParamsJson: { sessionId: "older" }, sessionDisplayId: "older", lastRunId: older.id,
+      guard: { refuseNewer: true } };
+    expect(await state.upsertTaskSession(late)).toBeNull();
+    expect(await state.clearTaskSessions(companyId, agent.id, {
+      taskKey: issue.id, expectedRunId: older.id, guard: { refuseNewer: true },
+    })).toBeNull();
+    let [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id));
+    expect(row.sessionDisplayId).toBe("newer");
+    // The run's own row, or an older run's, is still replaced.
+    expect((await state.upsertTaskSession({ ...late, lastRunId: newer.id, sessionDisplayId: "newer-2" }))?.sessionDisplayId).toBe("newer-2");
+    await state.upsertTaskSession({ ...base, sessionParamsJson: { sessionId: "older" }, sessionDisplayId: "older", lastRunId: older.id });
+    expect((await state.upsertTaskSession({ ...late, lastRunId: newer.id, sessionDisplayId: "newer-3" }))?.sessionDisplayId).toBe("newer-3");
+    expect(await state.clearTaskSessions(companyId, agent.id, {
+      taskKey: issue.id, expectedRunId: newer.id, guard: { refuseNewer: true },
+    })).toBe(1);
+    [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id));
+    expect(row).toBeUndefined();
+  });
 });

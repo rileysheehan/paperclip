@@ -712,6 +712,35 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.input.onProviderTraceFinalized).not.toHaveBeenCalled();
   });
 
+  it("publishes the task session while the run is running, before its terminal status (MER-2581)", async () => {
+    const f = await fixture();
+    await f.completion.completeRun(f.input);
+    expect(f.deps.upsertTaskSession).toHaveBeenCalledOnce();
+    expect(f.deps.upsertTaskSession.mock.calls[0]![0]).toMatchObject({ lastRunId: f.run.id, guard: { requireRunning: true } });
+    expect(f.deps.upsertTaskSession.mock.invocationCallOrder[0]!)
+      .toBeLessThan(f.deps.setRunStatusIfRunning.mock.invocationCallOrder[0]!);
+    expect((await read(f.run.id)).status).toBe("succeeded");
+  });
+
+  it("retries a failed early publish before the terminal status (MER-2581)", async () => {
+    const once = await fixture();
+    once.deps.upsertTaskSession.mockRejectedValueOnce(new Error("transient"));
+    await once.completion.completeRun(once.input);
+    expect(once.deps.upsertTaskSession).toHaveBeenCalledTimes(2);
+    expect(once.deps.upsertTaskSession.mock.invocationCallOrder[1]!)
+      .toBeLessThan(once.deps.setRunStatusIfRunning.mock.invocationCallOrder[0]!);
+  });
+
+  it("falls back to a guarded late write when every early publish fails (MER-2581)", async () => {
+    const down = await fixture();
+    for (let i = 0; i < 3; i += 1) down.deps.upsertTaskSession.mockRejectedValueOnce(new Error("down"));
+    await down.completion.completeRun(down.input);
+    expect(down.deps.upsertTaskSession).toHaveBeenCalledTimes(4);
+    expect(down.deps.upsertTaskSession.mock.calls[3]![0]).toMatchObject({ guard: { refuseNewer: true } });
+    expect(down.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
+    expect((await read(down.run.id)).status).toBe("succeeded");
+  });
+
   it("keeps completion and session persistence moving after a response comment fails", async () => {
     const f = await fixture();
     f.input.adapterResult.resultJson = { finalResponseDisposition: "final", finalResponse: "Completed the work." };
@@ -733,7 +762,8 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const f = await fixture();
     f.input.adapterResult.clearSession = true;
     await f.completion.completeRun(f.input);
-    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id });
+    expect(f.deps.clearTaskSessions).toHaveBeenCalledOnce();
+    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id, guard: { requireRunning: true } });
     expect(f.deps.upsertTaskSession).not.toHaveBeenCalled();
   });
 

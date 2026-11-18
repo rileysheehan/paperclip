@@ -19,7 +19,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailab
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
-import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
+import { type RunSessionOutcome, type TaskSessionWriteGuard, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType } from "./run-state.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, attachPaperclipSessionMetadataToSessionParams } from "./workspaces.js";
@@ -376,6 +376,9 @@ export async function recordRunPresentationDecision(db: Db, input: {
   });
 }
 
+// Early task-session publish attempts before the terminal write (MER-2581).
+const TASK_SESSION_PUBLISH_ATTEMPTS = 3;
+
 export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunCompletionDependencies) {
   const {
     getRun,
@@ -496,6 +499,50 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               "adapter_failed")
             : null;
 
+    // MER-2581: the run's task session is published while the run is still
+    // `running`, before its terminal status. From that terminal write on, the
+    // issue's next wake can start: a deferred wake is promoted at release, and a
+    // wake that arrives after the terminal write treats this run's lock as
+    // stale. Either one must read the session (and configuration metadata) this
+    // run produced, not the row from before it.
+    let taskSessionPublished = false;
+    async function publishTaskSession(sessionRun: Run, guard: TaskSessionWriteGuard) {
+      if (!taskKey) return true;
+      if (nativeTaskSessionPublicationHandled(sessionRun.runnerProfileJson, {
+        runId: sessionRun.id,
+        companyId: sessionRun.companyId,
+        agentId: agent.id,
+        taskKey,
+        adapterType: agent.adapterType,
+      })) return true;
+      if (
+        adapterResult.clearSession ||
+        (!nextSessionState.params && !nextSessionState.displayId)
+      ) {
+        return (await clearTaskSessions(agent.companyId, agent.id, {
+          taskKey,
+          adapterType: agent.adapterType,
+          expectedRunId: sessionRun.id,
+          guard,
+        })) !== null;
+      }
+      return (await upsertTaskSession({
+        companyId: agent.companyId,
+        agentId: agent.id,
+        adapterType: agent.adapterType,
+        taskKey,
+        sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+          nextSessionState.params,
+          configuredModel,
+          sessionConfigMetadata,
+        ),
+        sessionDisplayId: nextSessionState.displayId,
+        lastRunId: sessionRun.id,
+        lastError: runErrorMessage,
+        guard,
+      })) !== null;
+    }
+
     async function persistSessionState(finalizedRun: Run) {
       await updateRuntimeState(
         agent,
@@ -504,39 +551,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         { legacySessionId: nextSessionState.legacySessionId },
         normalizedUsage,
       );
-      if (!taskKey) return;
-      if (nativeTaskSessionPublicationHandled(finalizedRun.runnerProfileJson, {
-        runId: finalizedRun.id,
-        companyId: finalizedRun.companyId,
-        agentId: agent.id,
-        taskKey,
-        adapterType: agent.adapterType,
-      })) return;
-      if (
-        adapterResult.clearSession ||
-        (!nextSessionState.params && !nextSessionState.displayId)
-      ) {
-        await clearTaskSessions(agent.companyId, agent.id, {
-          taskKey,
-          adapterType: agent.adapterType,
-          expectedRunId: finalizedRun.id,
-        });
-      } else {
-        await upsertTaskSession({
-          companyId: agent.companyId,
-          agentId: agent.id,
-          adapterType: agent.adapterType,
-          taskKey,
-          sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
-            nextSessionState.params,
-            configuredModel,
-            sessionConfigMetadata,
-          ),
-          sessionDisplayId: nextSessionState.displayId,
-          lastRunId: finalizedRun.id,
-          lastError: runErrorMessage,
-        });
-      }
+      if (taskSessionPublished) return;
+      // Late write: the run left `running` before publishing (a Stop or a
+      // reconciler won), or every early attempt failed. The issue may already
+      // be released, so never undo a newer run's session.
+      await publishTaskSession(finalizedRun, { refuseNewer: true });
+      taskSessionPublished = true;
     }
 
     let logSummary: {
@@ -679,6 +699,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logSha256: logSummary?.sha256,
       logCompressed: logSummary?.compressed ?? false,
     };
+    for (let attempt = 1; attempt <= TASK_SESSION_PUBLISH_ATTEMPTS && !taskSessionPublished; attempt += 1) {
+      try {
+        if (!(await publishTaskSession(run, { requireRunning: true }))) break;   // left `running`: write late
+        taskSessionPublished = true;
+      } catch (err) {
+        logger.warn(
+          { err, runId: run.id, attempt },
+          "failed to publish task session before the terminal status write",
+        );
+        if (attempt < TASK_SESSION_PUBLISH_ATTEMPTS) {
+          await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+        }
+      }
+    }
     const persistedRunWrite = await measureRunPhase("completion.terminal_write", () => setRunStatusIfRunning(
       run.id,
       status,
@@ -761,8 +795,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
 
     const finalizedRun = persistedRun ?? (await getRun(run.id));
-    // Set once the task session for this run is saved, so the final write
-    // below does not repeat it (MER-2581).
+    // Set once persistSessionState has run, so the final write below does not
+    // repeat it (MER-2581).
     let sessionStatePersisted = false;
     const settleAgent = () => finalizeAgentStatus(agent.id, outcome, runErrorMessage, {
       keepIdleOnFailure:
@@ -994,12 +1028,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         resolvedPresentationDecision,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun);
-      // Persist before release: release can promote a deferred same-issue wake
-      // at once, and that successor must resume the session (and configuration
-      // metadata) this run just produced. Saving it afterwards let the successor
-      // read the predecessor's stale metadata and start fresh a second time
-      // (MER-2581). A failed write here is retried once at the old point below,
-      // so release still happens and the error still surfaces as before.
+      // Persist before release (MER-2581): the task session was normally
+      // published before the terminal write above; this saves runtime state and
+      // retries a publish that has not landed yet. A failure here is retried
+      // once at the old point below, so release and its error surface as before.
       try {
         await persistSessionState(livenessRun);
         sessionStatePersisted = true;
