@@ -701,7 +701,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     };
     for (let attempt = 1; attempt <= TASK_SESSION_PUBLISH_ATTEMPTS && !taskSessionPublished; attempt += 1) {
       try {
-        if (!(await publishTaskSession(run, { requireRunning: true }))) break;   // left `running`: write late
+        // The current row, not the run as it started: a native run records its
+        // own task-session publication on it while running, and then this
+        // publish must not write (or resurrect an operator-cleared) session.
+        const current = await getRun(run.id);
+        if (!current || current.status !== "running") break;   // left `running`: write late
+        if (!(await publishTaskSession(current, { requireRunning: true }))) break;
         taskSessionPublished = true;
       } catch (err) {
         logger.warn(
