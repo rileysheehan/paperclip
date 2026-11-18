@@ -2132,14 +2132,29 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           // (message_id, increasing within a chat) is before the /stop's, so a delayed /stop never stops a newer turn.
           // A message without a provider sequence is never selected. Without this, a /stop sent while the turn showed
           // "queued" answered "Nothing is running" and the turn ran later anyway (2026-11-14).
-          const stopSequence = endpoint.provider === "telegram"
-            ? (() => {
-                const message = (activeDelivery.normalizedEvent as { message?: { providerMessageSequence?: unknown } } | null)?.message;
-                const value = message?.providerMessageSequence;
-                return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
-              })()
+          // message_id is only ordered within ONE Telegram chat (Vasco, MER-2525). A basic group that migrates to a
+          // supergroup keeps this conversation and its older inbound links, but restarts the numbering in the new chat.
+          // So the sequence is compared only when the source and the /stop come from the same chat. A source from a
+          // different chat qualifies only when that chat is the migrated predecessor of the /stop's chat on this
+          // endpoint (its resource records migratedTo = the /stop's chat): the old group accepts no messages after
+          // migration, so all of its messages precede any message in the supergroup. A source or /stop whose chat is
+          // unknown is never selected.
+          const telegramChatOf = (value: unknown) => typeof value === "string" && value.length > 0
+            ? value.replace(/^telegram:/, "")
             : null;
-          if (!stopRunId && stopSequence !== null && existingConversation && principalResolution.userId) {
+          const stopEvent = endpoint.provider === "telegram"
+            ? (activeDelivery.normalizedEvent as {
+                message?: { providerMessageSequence?: unknown };
+                conversation?: { externalConversationId?: unknown };
+              } | null)
+            : null;
+          const stopSequence = (() => {
+            const value = stopEvent?.message?.providerMessageSequence;
+            return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+          })();
+          const stopChat = telegramChatOf(stopEvent?.conversation?.externalConversationId);
+          const sourceChat = sql`regexp_replace(${chatDeliveries.normalizedEvent} #>> '{conversation,externalConversationId}', '^telegram:', '')`;
+          if (!stopRunId && stopSequence !== null && stopChat !== null && existingConversation && principalResolution.userId) {
             const [pending] = await db
               .select({ id: heartbeatRuns.id })
               .from(heartbeatRuns)
@@ -2164,9 +2179,20 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${existingIssue.id}`,
                 ne(chatDeliveries.id, activeDelivery.id),
-                sql`case when jsonb_typeof(${chatDeliveries.normalizedEvent} #> '{message,providerMessageSequence}') = 'number'
-                  then (${chatDeliveries.normalizedEvent} #>> '{message,providerMessageSequence}')::numeric < ${stopSequence}
-                  else false end`,
+                sql`case
+                  when jsonb_typeof(${chatDeliveries.normalizedEvent} #> '{message,providerMessageSequence}') is distinct from 'number'
+                    or ${sourceChat} is null or ${sourceChat} = ''
+                    then false
+                  when ${sourceChat} = ${stopChat}
+                    then (${chatDeliveries.normalizedEvent} #>> '{message,providerMessageSequence}')::numeric < ${stopSequence}
+                  else exists (
+                    select 1 from ${chatEndpointResources}
+                    where ${chatEndpointResources.companyId} = ${endpoint.companyId}
+                      and ${chatEndpointResources.endpointId} = ${endpoint.id}
+                      and ${chatEndpointResources.type} = 'chat'
+                      and ${chatEndpointResources.providerResourceId} = ${sourceChat}
+                      and ${chatEndpointResources.metadata} ->> 'migratedTo' = ${stopChat}
+                  ) end`,
               ))
               .orderBy(desc(heartbeatRuns.createdAt))
               .limit(1);
