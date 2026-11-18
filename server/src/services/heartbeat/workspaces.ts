@@ -68,7 +68,8 @@ import {
   type ExecutionWorkspaceInput,
   type RealizedExecutionWorkspace,
 } from "../workspace-runtime.js";
-import { resolvePersistedGitWorkspaceSource } from "../persisted-workspace-source.js";
+import { formatPersistedRepositoryIdentityAdmission, resolvePersistedGitWorkspaceSource,
+  type PersistedRepositoryIdentityAdmission } from "../persisted-workspace-source.js";
 import { verifiedRecordedIsolatedRemoteSource } from "../isolated-remote-workspace-source.js";
 import { issueService } from "../issues.js";
 import { projectService } from "../projects.js";
@@ -3421,6 +3422,8 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         ? `${managedBase}-${createHash("sha256").update(workspace.repoUrl).digest("hex").slice(0, 12)}` : null,
     ].filter((value): value is string => Boolean(value));
     for (const sourceCwd of localWorkspaceSourcePaths(workspace)) await retainCurrentWorkspaceSource(sourceCwd);
+    // Recorded in the run log, before the provider starts: which spellings this run's admission compared.
+    const identityAdmissions: PersistedRepositoryIdentityAdmission[] = [];
     const cwd = await resolvePersistedGitWorkspaceSource({
       companyId: agent.companyId,
       projectId: sourceProjectId,
@@ -3443,6 +3446,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         });
         return original.cwd;
       } : undefined,
+      onRepositoryIdentityAdmission: admission => identityAdmissions.push(admission),
     });
     return {
       cwd,
@@ -3460,7 +3464,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
         repoRef: configuredSource?.repoRef ?? null,
       },
       workspaceHints: [],
-      warnings: [],
+      warnings: identityAdmissions.map(formatPersistedRepositoryIdentityAdmission),
       baseCwdFallback: false,
       materializationFailures: [],
     };
