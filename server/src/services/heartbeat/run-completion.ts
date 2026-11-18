@@ -848,6 +848,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
 
     const finalizedRun = persistedRun ?? (await getRun(run.id));
+    // Set once the task session for this run is saved, so the final write
+    // below does not repeat it (MER-2581).
+    let sessionStatePersisted = false;
     const settleAgent = () => finalizeAgentStatus(agent.id, outcome, runErrorMessage, {
       keepIdleOnFailure:
         outcome === "failed" &&
@@ -1087,6 +1090,21 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         resolvedPresentationDecision,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun);
+      // Persist before release: release can promote a deferred same-issue wake
+      // at once, and that successor must resume the session (and configuration
+      // metadata) this run just produced. Saving it afterwards let the successor
+      // read the predecessor's stale metadata and start fresh a second time
+      // (MER-2581). A failed write here is retried once at the old point below,
+      // so release still happens and the error still surfaces as before.
+      try {
+        await persistSessionState(livenessRun);
+        sessionStatePersisted = true;
+      } catch (err) {
+        logger.warn(
+          { err, runId: livenessRun.id, issueId },
+          "failed to persist task session before issue release; retrying after release",
+        );
+      }
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: conversationSettled ||
           readNonEmptyString(
@@ -1173,7 +1191,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       }
     }
 
-    if (finalizedRun) {
+    if (finalizedRun && !sessionStatePersisted) {
       await persistSessionState(finalizedRun);
       await forgetSessionsOfDeletedRun(db, finalizedRun);
       await forgetHandoffAfterDeletedRuns(db, finalizedRun);
