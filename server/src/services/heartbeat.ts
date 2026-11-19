@@ -542,6 +542,7 @@ import {
 
 
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
+import { formatPersistedRepositoryIdentityAdmission, REPOSITORY_IDENTITY_ADMITTED_EVENT } from "./persisted-workspace-source.js";
 
 
 import { environmentService } from "./environments.js";
@@ -3452,6 +3453,16 @@ export function heartbeatService(
           level: "info",
           message: "run started",
         });
+        // Attempt-bound and host-owned: after this attempt's "run started", before its provider starts (MER-2514).
+        for (const admission of resolvedWorkspace.repositoryIdentityAdmissions ?? []) {
+          await appendRunEvent(currentRun, {
+            eventType: REPOSITORY_IDENTITY_ADMITTED_EVENT,
+            stream: "system",
+            level: "info",
+            message: formatPersistedRepositoryIdentityAdmission(admission),
+            payload: { ...admission },
+          });
+        }
 
         const { currentUserRedactionOptions, appendIdentityRedactedLog, onLog, onPersistedNativeLog, onAdapterMeta, onAdapterEvent } =
           await timePreparation("run_output", () => runOutput.begin(currentRun));

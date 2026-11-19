@@ -50,6 +50,67 @@ async function readOrigin(cwd: string): Promise<string | null> {
   }).catch(() => null);
 }
 
+// Repository identity is relaxed only where the host's own rules are known: GitHub serves one
+// repository at `https://github.com/o/r`, `ssh://git@github.com[:22]/o/r` and `git@github.com:o/r`,
+// with or without `.git`, owner and name case-insensitive. Generic Git servers distinguish all of
+// these (an absolute SSH path, `.git`, case), so any other host keeps exact text only.
+const GITHUB_HOST = "github.com";
+const GITHUB_OWNER = "[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?";
+const GITHUB_NAME = "[A-Za-z0-9._-]+";
+// Raw text, never a URL parser: WHATWG URL resolves `..`, decodes `%2e` and drops control characters
+// before any check could see them, which would map a different repository onto a clean spelling.
+const GITHUB_SPELLINGS = [
+  new RegExp(`^https://([A-Za-z0-9.-]+)/(${GITHUB_OWNER})/(${GITHUB_NAME})/?$`),
+  new RegExp(`^ssh://git@([A-Za-z0-9.-]+)(?::22)?/(${GITHUB_OWNER})/(${GITHUB_NAME})/?$`),
+  new RegExp(`^git@([A-Za-z0-9.-]+):(${GITHUB_OWNER})/(${GITHUB_NAME})$`),
+];
+
+/** `github.com/owner/repo` (lower case) when `value` is one of GitHub's own spellings of a repository;
+ * `null` for anything else (another host, user, port, credentials, a query or fragment, a nested,
+ * dot or encoded path, a control character, a local path), which can match only as exact text. */
+export function persistedRepositoryIdentity(value: string): string | null {
+  for (const spelling of GITHUB_SPELLINGS) {
+    const match = spelling.exec(value);
+    if (!match) continue;
+    const [, host, owner, rawName] = match;
+    const name = rawName!.endsWith(".git") ? rawName!.slice(0, -4) : rawName!;
+    if (host!.toLowerCase() !== GITHUB_HOST || !name || name === "." || name === "..") return null;
+    return `${GITHUB_HOST}/${owner!.toLowerCase()}/${name.toLowerCase()}`;
+  }
+  return null;
+}
+
+/** How the stored origin names the recorded repository: the same text, as before (`exact`), or the same
+ * GitHub repository in another of GitHub's spellings (`identity`). A missing or ambiguous origin never matches. */
+function originMatchesRecordedRepository(origin: string | null, recorded: string): "exact" | "identity" | null {
+  if (origin === null) return null;
+  const expected = recorded.trim();
+  if (origin === expected) return "exact";
+  const identity = persistedRepositoryIdentity(origin);
+  return identity !== null && identity === persistedRepositoryIdentity(expected) ? "identity" : null;
+}
+
+/** A reused source admitted only because its stored origin is another GitHub spelling of the recorded
+ * repository. Both spellings have an identity, so neither can carry credentials, a query or a fragment. */
+export type PersistedRepositoryIdentityAdmission = {
+  owner: string;
+  recorded: string;
+  origin: string;
+  identity: string;
+};
+
+/** The host-owned run event that records an identity admission for the attempt that starts the provider. Its
+ * namespace is reserved: adapter-authored events with this prefix are dropped (heartbeat/run-output). */
+export const REPOSITORY_IDENTITY_EVENT_PREFIX = "workspace.repository_identity_";
+export const REPOSITORY_IDENTITY_ADMITTED_EVENT = `${REPOSITORY_IDENTITY_EVENT_PREFIX}admitted`;
+
+/** The run-log line for an identity admission: the two spellings compared and the owner admitted. */
+export function formatPersistedRepositoryIdentityAdmission(admission: PersistedRepositoryIdentityAdmission): string {
+  return `Reused worktree source admitted by repository identity ${admission.identity}: recorded `
+    + `${JSON.stringify(admission.recorded)}, owner origin ${JSON.stringify(admission.origin)}, `
+    + `owner ${JSON.stringify(admission.owner)}.`;
+}
+
 async function gitDirectory(cwd: string, flag: "--absolute-git-dir" | "--git-common-dir"): Promise<string | null> {
   const directory = await exec("git", ["rev-parse", "--path-format=absolute", flag], {
     cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, timeout: 10_000, maxBuffer: 16 * 1024,
@@ -108,8 +169,17 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   candidateBaseCwds: string[];
   managedSourceRoot: string;
   materializeOriginalRepository?: () => Promise<string>;
+  /** Called once, just before returning, when the returned owner was admitted by identity rather than exact text. */
+  onRepositoryIdentityAdmission?: (admission: PersistedRepositoryIdentityAdmission) => void;
 }): Promise<string> {
   const workspace = input.workspace;
+  const admit = (owner: string, origin: string | null, match: "exact" | "identity" | null): string => {
+    if (match === "identity" && origin !== null && workspace.repoUrl) {
+      input.onRepositoryIdentityAdmission?.({ owner, recorded: workspace.repoUrl.trim(), origin,
+        identity: persistedRepositoryIdentity(origin)! });
+    }
+    return owner;
+  };
   if (workspace.companyId !== input.companyId || workspace.projectId !== input.projectId) {
     fail(workspace, "source_scope_mismatch");
   }
@@ -163,11 +233,13 @@ export async function resolvePersistedGitWorkspaceSource(input: {
       const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: existing, repoRoot: owner, expectedBranchName: null });
       if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
       if (!inspection.valid || !await hasLinkedWorktreeStorage(existing, owner)) continue;
-      if (workspace.repoUrl && await readOrigin(owner) !== workspace.repoUrl.trim()) {
+      const origin = workspace.repoUrl ? await readOrigin(owner) : null;
+      const match = workspace.repoUrl ? originMatchesRecordedRepository(origin, workspace.repoUrl) : "exact";
+      if (!match) {
         repositoryMismatch = true;
         continue;
       }
-      return owner;
+      return admit(owner, origin, match);
     }
     if (failedInspection) failInspection(workspace, failedInspection);
     fail(workspace, repositoryMismatch ? "source_repository_mismatch" : "source_registration_unproven");
@@ -181,9 +253,11 @@ export async function resolvePersistedGitWorkspaceSource(input: {
   // primary is never a fallback for a missing historical worktree.
   let failedInspection: ManagedGitInspectionDiagnostic | null = null;
   for (const candidate of knownRoots) {
-    if (workspace.repoUrl && await readOrigin(candidate) !== workspace.repoUrl.trim()) continue;
+    const origin = await readOrigin(candidate);
+    const match = originMatchesRecordedRepository(origin, workspace.repoUrl!);
+    if (!match) continue;
     const inspection = await inspectManagedGitWorktreeBranch({ worktreePath: candidate, repoRoot: candidate, expectedBranchName: null });
-    if (inspection.valid) return candidate;
+    if (inspection.valid) return admit(candidate, origin, match);
     if (inspection.inspectionDiagnostic) failedInspection ??= inspection.inspectionDiagnostic;
   }
   if (failedInspection) failInspection(workspace, failedInspection);
@@ -194,7 +268,11 @@ export async function resolvePersistedGitWorkspaceSource(input: {
     const materialized = await input.materializeOriginalRepository();
     const owner = await canonicalDirectory(materialized);
     const expectedRoots = await roots();
-    if (owner && expectedRoots.has(owner) && await readOrigin(owner) === workspace.repoUrl.trim()) return owner;
+    if (owner && expectedRoots.has(owner)) {
+      const origin = await readOrigin(owner);
+      const match = originMatchesRecordedRepository(origin, workspace.repoUrl);
+      if (match) return admit(owner, origin, match);
+    }
   }
   fail(workspace, "source_repository_unavailable");
 }
