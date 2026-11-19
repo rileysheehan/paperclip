@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, issueApprovals, budgetReservations, caseHandoffs, cases, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -701,7 +701,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     f.deps.setRunStatusIfRunning.mockRejectedValueOnce(writeError);
     await expect(f.completion.completeRun(f.input)).rejects.toBe(writeError);
     expect(f.input.onProviderTraceFinalized).toHaveBeenCalledOnce();
-    expect(f.deps.setRunStatusIfRunning).toHaveBeenCalledWith(f.run.id, "succeeded", expect.objectContaining({ stdoutExcerpt: "last provider output", logBytes: 99 }), expect.any(Object));
+    expect(f.deps.setRunStatusIfRunning).toHaveBeenCalledWith(f.run.id, "succeeded", expect.objectContaining({ stdoutExcerpt: "last provider output", logBytes: 99 }), expect.any(Object), { inTerminalWrite: expect.any(Function) });
   });
 
   it("keeps a failed trace finalization eligible for the executor's cleanup retry", async () => {
@@ -710,6 +710,110 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await f.completion.completeRun(f.input);
     expect((await read(f.run.id)).status).toBe("succeeded");
     expect(f.input.onProviderTraceFinalized).not.toHaveBeenCalled();
+  });
+
+  describe("the task session commits with the terminal status (MER-2581)", () => {
+    const sessions = (f: Awaited<ReturnType<typeof fixture>>) => db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agent.id));
+    const prior = (f: Awaited<ReturnType<typeof fixture>>) => db.insert(agentTaskSessions).values({ companyId: f.run.companyId,
+      agentId: f.agent.id, adapterType: "process", taskKey: "completion-task", sessionParamsJson: { sessionId: "prior-session" },
+      sessionDisplayId: "prior-session", lastError: "earlier" }).returning().then(rows => rows[0]!);
+    // A real database failure inside the write's savepoint, not a mock rejection.
+    const failInSavepoint = async (input: { tx?: { transaction: (fn: (tx: typeof db) => Promise<unknown>) => Promise<unknown> } }) => {
+      if (!input.tx) throw new Error("expected an in-transaction write");
+      return input.tx.transaction(async (tx) => tx.execute(sql`select 1 / 0`));
+    };
+
+    it("writes the session inside the terminal write's transaction, invisible until both commit", async () => {
+      const f = await fixture();
+      const real = f.deps.upsertTaskSession.getMockImplementation()!;
+      let seenDuring: { status: string; sessions: number } | null = null;
+      f.deps.upsertTaskSession.mockImplementationOnce(async (input) => {
+        const saved = await real(input);
+        // Another connection, mid-transaction: the run is still running and no session is visible.
+        seenDuring = { status: (await read(f.run.id)).status, sessions: (await sessions(f)).length };
+        return saved;
+      });
+      await f.completion.completeRun(f.input);
+      expect(f.deps.upsertTaskSession).toHaveBeenCalledOnce();
+      expect(f.deps.upsertTaskSession.mock.calls[0]![0]).toMatchObject({ lastRunId: f.run.id, guard: { refuseNewer: true }, tx: expect.anything() });
+      expect(seenDuring).toEqual({ status: "running", sessions: 0 });
+      expect((await read(f.run.id)).status).toBe("succeeded");
+      expect((await sessions(f)).map(row => [row.sessionDisplayId, row.lastRunId])).toEqual([["provider-session", f.run.id]]);
+    });
+
+    it("clears inside the same transaction too", async () => {
+      const f = await fixture();
+      f.input.adapterResult.clearSession = true;
+      await prior(f);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.clearTaskSessions).toHaveBeenCalledOnce();
+      expect(f.deps.clearTaskSessions.mock.calls[0]![2]).toMatchObject({ expectedRunId: f.run.id, tx: expect.anything() });
+      expect(await sessions(f)).toEqual([]);
+    });
+
+    it("retries a failed write in its own savepoint and keeps the terminal status", async () => {
+      const f = await fixture();
+      f.deps.upsertTaskSession.mockImplementationOnce(failInSavepoint as never);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.upsertTaskSession).toHaveBeenCalledTimes(2);
+      expect(f.deps.upsertTaskSession.mock.calls[1]![0]).toMatchObject({ tx: expect.anything() });
+      expect((await read(f.run.id)).status).toBe("succeeded");
+      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["provider-session"]);
+    });
+
+    it("falls back to the guarded late write when every in-transaction attempt fails", async () => {
+      const f = await fixture();
+      for (let i = 0; i < 3; i += 1) f.deps.upsertTaskSession.mockImplementationOnce(failInSavepoint as never);
+      await f.completion.completeRun(f.input);
+      expect(f.deps.upsertTaskSession).toHaveBeenCalledTimes(4);
+      expect(f.deps.upsertTaskSession.mock.calls[3]![0]).toMatchObject({ guard: { refuseNewer: true } });
+      expect(f.deps.upsertTaskSession.mock.calls[3]![0]).not.toHaveProperty("tx");
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledOnce();
+      expect((await read(f.run.id)).status).toBe("succeeded");
+      expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["provider-session"]);
+    });
+
+    describe("a conflicting terminal writer wins", () => {
+      // The conflicting status commits just before this run's compare-and-set. What any other connection sees at
+      // that moment is what a successor admitted then would be handed: it must be the session from before the run.
+      async function conflicted(f: Awaited<ReturnType<typeof fixture>>) {
+        const real = f.deps.setRunStatusIfRunning.getMockImplementation()!;
+        let seenAtConflict: Array<string | null> | null = null;
+        f.deps.setRunStatusIfRunning.mockImplementationOnce(async (...args) => {
+          await db.update(heartbeatRuns).set({ status: "failed", error: "reconciled elsewhere" }).where(eq(heartbeatRuns.id, f.run.id));
+          seenAtConflict = (await sessions(f)).map(row => row.sessionDisplayId);
+          return real(...args);
+        });
+        await f.completion.completeRun(f.input);
+        expect((await read(f.run.id)).status).toBe("failed");
+        expect(f.deps.releaseIssueExecutionAndPromote).not.toHaveBeenCalled();
+        return seenAtConflict;
+      }
+
+      it("never makes this run's session visible", async () => {
+        const f = await fixture();
+        const before = await prior(f);
+        expect(await conflicted(f)).toEqual(["prior-session"]);
+        expect(f.deps.upsertTaskSession).not.toHaveBeenCalled();
+        expect(await sessions(f)).toEqual([expect.objectContaining({ id: before.id, sessionDisplayId: "prior-session",
+          sessionParamsJson: { sessionId: "prior-session" }, lastRunId: null, lastError: "earlier" })]);
+      });
+
+      it("writes no row when there was no prior session", async () => {
+        const f = await fixture();
+        expect(await conflicted(f)).toEqual([]);
+        expect(await sessions(f)).toEqual([]);
+      });
+
+      it("never clears the prior session", async () => {
+        const f = await fixture();
+        f.input.adapterResult.clearSession = true;
+        await prior(f);
+        expect(await conflicted(f)).toEqual(["prior-session"]);
+        expect(f.deps.clearTaskSessions).not.toHaveBeenCalled();
+        expect((await sessions(f)).map(row => row.sessionDisplayId)).toEqual(["prior-session"]);
+      });
+    });
   });
 
   it("keeps completion and session persistence moving after a response comment fails", async () => {
@@ -733,7 +837,8 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const f = await fixture();
     f.input.adapterResult.clearSession = true;
     await f.completion.completeRun(f.input);
-    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id });
+    expect(f.deps.clearTaskSessions).toHaveBeenCalledOnce();
+    expect(f.deps.clearTaskSessions).toHaveBeenCalledWith(f.run.companyId, f.agent.id, { taskKey: "completion-task", adapterType: "process", expectedRunId: f.run.id, guard: { refuseNewer: true }, tx: expect.anything() });
     expect(f.deps.upsertTaskSession).not.toHaveBeenCalled();
   });
 
