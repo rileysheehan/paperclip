@@ -2,7 +2,7 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { subscribeDatabaseWork } from "@paperclipai/db";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createHmac, randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { desc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
@@ -1034,7 +1034,138 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     await expect(svc.evaluateActivityGate(activityGateRow(projectRoutine), now)).resolves.toMatchObject({ fire: true });
   });
 
-  it("creates a fresh execution issue when the previous routine issue is open but idle", async () => {
+  // MER-2613: a coalescing policy must treat an unfinished pass that waits without a live
+  // heartbeat (blocked on a dependency, in_review on a human card, between heartbeats) as
+  // the active execution, and must free the next occurrence once that pass is finished.
+  async function seedScheduledPass(opts: {
+    policy: "coalesce_if_active" | "skip_if_active" | "always_enqueue";
+    keepFinishedExecutionRun?: boolean;
+  }) {
+    const fixture = await seedFixture();
+    const { routine, svc } = fixture;
+    if (opts.policy !== "coalesce_if_active") {
+      await db.update(routines).set({ concurrencyPolicy: opts.policy }).where(eq(routines.id, routine.id));
+    }
+    const { trigger } = await svc.createTrigger(
+      routine.id,
+      { kind: "schedule", enabled: true, cronExpression: "15 8 * * *", timezone: "America/Chicago" },
+      {},
+    );
+    await svc.tickScheduledTriggers(trigger.nextRunAt!);
+    const [firstRun] = await db.select().from(routineRuns).where(eq(routineRuns.routineId, routine.id));
+    expect(firstRun?.status).toBe("issue_created");
+    const originalIssueId = firstRun!.linkedIssueId!;
+    const [original] = await db.select().from(issues).where(eq(issues.id, originalIssueId));
+    expect(original?.originFingerprint).toBe(firstRun!.dispatchFingerprint);
+    return { ...fixture, firstRun: firstRun!, originalIssueId, triggerId: trigger.id, opts };
+  }
+
+  async function parkPass(
+    seeded: Awaited<ReturnType<typeof seedScheduledPass>>,
+    patch: Partial<typeof issues.$inferInsert>,
+  ) {
+    const [issue] = await db.select().from(issues).where(eq(issues.id, seeded.originalIssueId));
+    // The pass's own worker finished: no heartbeat run is queued, running or awaiting retry.
+    await db
+      .update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, issue!.executionRunId!));
+    await db
+      .update(issues)
+      .set({
+        ...(seeded.opts.keepFinishedExecutionRun ? {} : { executionRunId: null, executionLockedAt: null }),
+        ...patch,
+        updatedAt: new Date(),
+      })
+      .where(eq(issues.id, seeded.originalIssueId));
+  }
+
+  async function tickNext(seeded: Awaited<ReturnType<typeof seedScheduledPass>>) {
+    const [trigger] = await db.select().from(routineTriggers).where(eq(routineTriggers.id, seeded.triggerId));
+    await seeded.svc.tickScheduledTriggers(trigger!.nextRunAt!);
+    const runs = await db
+      .select()
+      .from(routineRuns)
+      .where(eq(routineRuns.routineId, seeded.routine.id))
+      .orderBy(desc(routineRuns.triggeredAt));
+    const routineIssues = await db.select({ id: issues.id }).from(issues).where(eq(issues.originId, seeded.routine.id));
+    return { run: runs[0]!, runCount: runs.length, issueIds: routineIssues.map((row) => row.id) };
+  }
+
+  for (const policy of ["coalesce_if_active", "skip_if_active"] as const) {
+    for (const status of ["backlog", "todo", "in_progress", "in_review", "blocked"] as const) {
+      for (const keepFinishedExecutionRun of [false, true]) {
+        it(`${policy} links a ${status} pass with no live heartbeat (execution run ${keepFinishedExecutionRun ? "finished" : "cleared"}) instead of creating another issue`, async () => {
+          const seeded = await seedScheduledPass({ policy, keepFinishedExecutionRun });
+          await parkPass(seeded, { status });
+          const wakeupsBefore = seeded.wakeups.length;
+
+          const detailBefore = await seeded.svc.getDetail(seeded.routine.id);
+          // The detail's activeIssue keeps its "has a live run" meaning (unchanged scope).
+          expect(detailBefore?.activeIssue).toBeNull();
+
+          const { run, runCount, issueIds } = await tickNext(seeded);
+          expect(runCount).toBe(2);
+          expect(run.source).toBe("schedule");
+          expect(run.dispatchFingerprint).toBe(seeded.firstRun.dispatchFingerprint);
+          expect(run.status).toBe(policy === "skip_if_active" ? "skipped" : "coalesced");
+          expect(run.linkedIssueId).toBe(seeded.originalIssueId);
+          expect(run.coalescedIntoRunId).toBe(seeded.firstRun.id);
+          expect(issueIds).toEqual([seeded.originalIssueId]);
+          expect(seeded.wakeups.length).toBe(wakeupsBefore);
+          const [original] = await db.select().from(issues).where(eq(issues.id, seeded.originalIssueId));
+          expect(original?.status).toBe(status);
+        });
+      }
+    }
+  }
+
+  for (const status of ["done", "cancelled"] as const) {
+    it(`creates the next ordinary occurrence once the pass is ${status}`, async () => {
+      const seeded = await seedScheduledPass({ policy: "coalesce_if_active" });
+      await parkPass(seeded, {
+        status,
+        ...(status === "done" ? { completedAt: new Date() } : { cancelledAt: new Date() }),
+      });
+
+      const { run, issueIds } = await tickNext(seeded);
+      expect(run.status).toBe("issue_created");
+      expect(run.linkedIssueId).not.toBe(seeded.originalIssueId);
+      expect(issueIds).toHaveLength(2);
+      expect(issueIds).toContain(seeded.originalIssueId);
+      expect(issueIds).toContain(run.linkedIssueId);
+    });
+  }
+
+  it("creates the next occurrence when the unfinished pass is hidden", async () => {
+    const seeded = await seedScheduledPass({ policy: "coalesce_if_active" });
+    await parkPass(seeded, { status: "blocked", hiddenAt: new Date() });
+
+    const { run, issueIds } = await tickNext(seeded);
+    expect(run.status).toBe("issue_created");
+    expect(run.linkedIssueId).not.toBe(seeded.originalIssueId);
+    expect(issueIds).toHaveLength(2);
+  });
+
+  it("does not link a waiting pass dispatched with a different fingerprint", async () => {
+    const seeded = await seedScheduledPass({ policy: "coalesce_if_active" });
+    await parkPass(seeded, { status: "blocked", originFingerprint: "a-different-dispatch" });
+
+    const { run, issueIds } = await tickNext(seeded);
+    expect(run.status).toBe("issue_created");
+    expect(issueIds).toHaveLength(2);
+  });
+
+  it("still enqueues a new issue under always_enqueue while a pass waits", async () => {
+    const seeded = await seedScheduledPass({ policy: "always_enqueue" });
+    await parkPass(seeded, { status: "blocked" });
+
+    const { run, issueIds } = await tickNext(seeded);
+    expect(run.status).toBe("issue_created");
+    expect(issueIds).toHaveLength(2);
+  });
+
+  it("coalesces a manual run into an open but idle legacy routine issue", async () => {
     const { companyId, issueSvc, routine, svc } = await seedFixture();
     const previousRunId = randomUUID();
     const previousIssue = await issueSvc.create(companyId, {
@@ -1065,20 +1196,16 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(detailBefore?.activeIssue).toBeNull();
 
     const run = await svc.runRoutine(routine.id, { source: "manual" });
-    expect(run.status).toBe("issue_created");
-    expect(run.linkedIssueId).not.toBe(previousIssue.id);
+    expect(run.status).toBe("coalesced");
+    expect(run.linkedIssueId).toBe(previousIssue.id);
+    expect(run.coalescedIntoRunId).toBe(previousRunId);
 
     const routineIssues = await db
-      .select({
-        id: issues.id,
-        originRunId: issues.originRunId,
-      })
+      .select({ id: issues.id })
       .from(issues)
       .where(eq(issues.originId, routine.id));
 
-    expect(routineIssues).toHaveLength(2);
-    expect(routineIssues.map((issue) => issue.id)).toContain(previousIssue.id);
-    expect(routineIssues.map((issue) => issue.id)).toContain(run.linkedIssueId);
+    expect(routineIssues).toEqual([{ id: previousIssue.id }]);
   });
 
   it("creates draft routines without a project or default assignee", async () => {
