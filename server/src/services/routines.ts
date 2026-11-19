@@ -1683,6 +1683,39 @@ export function routineService(
       .then((rows) => rows[0]?.issues ?? null);
   }
 
+  // Concurrency policy target for dispatch: any visible open execution issue for the same
+  // routine origin and dispatch fingerprint, whether or not a heartbeat run is live. An
+  // unfinished pass that waits (blocked on a dependency, in_review on a human card, or
+  // between heartbeats) is still the active execution; only done/cancelled/hidden frees
+  // the next occurrence. findLiveExecutionIssue keeps the narrower "has a live run"
+  // meaning for the routine detail's activeIssue display.
+  async function findOpenExecutionIssue(
+    routine: typeof routines.$inferSelect,
+    executor: Db = db,
+    dispatchFingerprint?: string | null,
+    origin?: { kind: string; id: string | null; allowLegacyDefault?: boolean },
+  ) {
+    const fingerprintCondition = routineExecutionFingerprintCondition(dispatchFingerprint, origin?.allowLegacyDefault);
+    const originKind = origin?.kind ?? "routine_execution";
+    const originId = origin?.id ?? routine.id;
+    return executor
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.companyId, routine.companyId),
+          eq(issues.originKind, originKind),
+          eq(issues.originId, originId),
+          inArray(issues.status, OPEN_ISSUE_STATUSES),
+          visibleIssueCondition(),
+          ...(fingerprintCondition ? [fingerprintCondition] : []),
+        ),
+      )
+      .orderBy(desc(issues.updatedAt), desc(issues.createdAt))
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+  }
+
   async function finalizeRun(runId: string, patch: Partial<typeof routineRuns.$inferInsert>, executor: Db = db) {
     return finalizeRoutineRun(executor, runId, patch);
   }
@@ -1986,7 +2019,7 @@ export function routineService(
 
       let createdIssue: Awaited<ReturnType<typeof issueSvc.create>> | null = null;
       try {
-        const activeIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
+        const activeIssue = await findOpenExecutionIssue(input.routine, txDb, dispatchFingerprint, {
           kind: issueOriginKind,
           id: issueOriginId,
           allowLegacyDefault: !creationRunFingerprint,
@@ -2049,7 +2082,7 @@ export function routineService(
             throw error;
           }
 
-          const existingIssue = await findLiveExecutionIssue(input.routine, txDb, dispatchFingerprint, {
+          const existingIssue = await findOpenExecutionIssue(input.routine, txDb, dispatchFingerprint, {
             kind: issueOriginKind,
             id: issueOriginId,
             allowLegacyDefault: !creationRunFingerprint,
