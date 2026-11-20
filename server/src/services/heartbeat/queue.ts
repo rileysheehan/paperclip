@@ -13,6 +13,14 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import {
+  allocateRunLanes,
+  conversationLaneRunIds,
+  hasFreeRunSlot,
+  returnRunSlot,
+  takeRunSlot,
+  type RunLanes,
+} from "./conversation-lane.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -651,6 +659,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       >();
     }
     return issuesSvc.listDependencyReadiness(companyId, issueIds);
+  }
+
+  /** Running runs of an agent split by lane (MER-2063): a person's turns vs everything else. */
+  async function countRunningRunsByLane(agentId: string, companyId: string) {
+    const running = await db
+      .select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running")));
+    const laneRuns = await conversationLaneRunIds(db, companyId, running);
+    return { conversation: laneRuns.size, other: running.length - laneRuns.size };
   }
 
   async function countRunningRunsForAgent(agentId: string) {
@@ -2733,9 +2751,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         return [];
       }
       const policy = parseHeartbeatPolicy(agent);
-      const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
-      if (availableSlots <= 0) return [];
+      // MER-2063: with no conversation lane this is upstream's single pool, counted the upstream way.
+      const conversationLane = policy.maxConcurrentConversationRuns > 0;
+      let lanes: RunLanes;
+      if (conversationLane) {
+        const runningByLane = await countRunningRunsByLane(agentId, agent.companyId);
+        lanes = allocateRunLanes({
+          maxConcurrentRuns: policy.maxConcurrentRuns,
+          maxConcurrentConversationRuns: policy.maxConcurrentConversationRuns,
+          runningConversation: runningByLane.conversation,
+          runningOther: runningByLane.other,
+        });
+      } else {
+        lanes = { conversationFree: 0, generalFree: Math.max(0, policy.maxConcurrentRuns - await countRunningRunsForAgent(agentId)) };
+      }
+      if (!hasFreeRunSlot(lanes)) return [];
 
       const queuedRuns = await listQueuedRunCandidates(agentId, cutoff);
       forgetSettledClaimBackoffs(agentId, queuedRuns);
@@ -2755,13 +2785,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
       const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
+      const laneRunIds = conversationLane
+        ? await conversationLaneRunIds(db, agent.companyId, queuedRuns)
+        : new Set<string>();
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
       const slots = { full: false };
       let claimAttempts = 0;
       const triedThisPass: string[] = [];
       for (let candidate = dispatcher.next(); candidate; candidate = dispatcher.next()) {
-        if (claimedRuns.length >= availableSlots || slots.full || isRunAdmissionClosed() || signal.aborted) break;
+        if (!hasFreeRunSlot(lanes) || slots.full || isRunAdmissionClosed() || signal.aborted) break;
         const taskStamp = queuedRunTaskStamp(candidate, issueById);
         if (triedRunIds.has(candidate.id) || (!retryRefused && claimBackedOff(candidate.id, new Date(), taskStamp))) continue;
         if (claimAttempts >= QUEUED_RUN_CLAIM_ATTEMPTS_PER_PASS) {
@@ -2769,13 +2802,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
+        // MER-2063: a person's turn uses its lane first, then the shared pool; board work only the shared pool.
+        const lane = takeRunSlot(lanes, laneRunIds.has(candidate.id));
+        if (!lane) continue; // board work while only the conversation lane is free
         const start = await reserveAutomaticRunStart(db, candidate, { personOrigin: dispatcher.personOrigin(candidate) });
-        if (start.held) continue;
+        if (start.held) {
+          returnRunSlot(lanes, lane);
+          continue;
+        }
         claimAttempts += 1;
         triedThisPass.push(candidate.id);
         const [queuedRun] = await db.select().from(heartbeatRuns).where(and(
           eq(heartbeatRuns.id, candidate.id), eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.status, "queued")));
         if (!queuedRun) {
+          returnRunSlot(lanes, lane);
           await start.release();
           continue;
         }
@@ -2783,6 +2823,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         try {
           claimed = await claimQueuedRun(queuedRun, companyAgents, deferredPostCommitEffects, deferredCancellations, slots);
         } catch (err) {
+          returnRunSlot(lanes, lane);
           await start.release();
           if (isPermanentClaimRejection(err)) {
             rejectedClaims.push({ run: queuedRun, err });
@@ -2798,6 +2839,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
         if (!claimed) {
+          returnRunSlot(lanes, lane);
           await start.release();
           if (slots.full) break;
           noteDeclinedAgedClaim(candidate, "claim_declined");
