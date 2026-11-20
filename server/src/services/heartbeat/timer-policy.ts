@@ -4,6 +4,7 @@ import { and, eq, gte, lt, notInArray, sql, isNull, inArray, type SQL } from "dr
 import { asBoolean, asNumber, parseObject } from "../../adapters/utils.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../heartbeat-policy.js";
 import { nonIdleSlackIssueCondition } from "../slack-conversation-state.js";
+import { DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS } from "./conversation-lane.js";
 
 const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
@@ -33,6 +34,15 @@ export function maxConcurrentRunsSql(): SQL<number> {
     else ${HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT} end)`;
 }
 
+/** The same value as `parseHeartbeatPolicy(agent).maxConcurrentConversationRuns`, read in SQL (MER-2063). */
+export function maxConcurrentConversationRunsSql(): SQL<number> {
+  const configured = sql`${agents.runtimeConfig}->'heartbeat'->'maxConcurrentConversationRuns'`;
+  return sql<number>`(case
+    when jsonb_typeof(${configured}) = 'number' and (${configured})::text::numeric >= 0
+      then floor((${configured})::text::numeric)
+    else ${DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS} end)`;
+}
+
 export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSelect): boolean {
   const record = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
   if (!record(agent.runtimeConfig)) return false;
@@ -43,7 +53,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
     "skipTimerWhenNoActionableWork", "requireActionableTimerWork", "issueOnlyTimer"]) {
     if (heartbeat[key] !== undefined && typeof heartbeat[key] !== "boolean") return false;
   }
-  for (const key of ["intervalSec", "maxConcurrentRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
+  for (const key of ["intervalSec", "maxConcurrentRuns", "maxConcurrentConversationRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
     "maxDailyCostCents", "dailyCostCentsLimit", "dailySpendCentsLimit", "dailyBudgetCents"]) {
     const v = heartbeat[key];
     if (v !== undefined && v !== null && v !== "" && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) return false;
@@ -62,6 +72,10 @@ export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
     maxConcurrentRuns: agent.adapterType === "paperclip_runner" &&
       SINGLE_RUN_RUNNER_PROVIDERS.includes(String(parseObject(agent.adapterConfig).provider))
       ? 1 : normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns),
+    // MER-2063: opt-in slots for a person's chat turn (conversation-lane.ts); the default 0 is the old single pool.
+    maxConcurrentConversationRuns:
+      normalizeOptionalNonNegativeInteger(heartbeat.maxConcurrentConversationRuns) ??
+      DEFAULT_MAX_CONCURRENT_CONVERSATION_RUNS,
     skipTimerWhenNoActionableWork: asBoolean(
       heartbeat.skipTimerWhenNoActionableWork ??
         heartbeat.requireActionableTimerWork ??
