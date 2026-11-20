@@ -555,4 +555,66 @@ describePostgres("heartbeat run state database wiring", () => {
     const [retained] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.id, saved!.id));
     expect(retained.sessionDisplayId).toBe("retained");
   });
+
+  it("writes a task session inside a caller's transaction, as a savepoint (MER-2581)", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, invocationSource: "assignment", status: "running",
+    }).returning();
+    const input = {
+      companyId, agentId: agent.id, adapterType: agent.adapterType, taskKey: issue.id,
+      sessionParamsJson: { sessionId: "in-tx" }, sessionDisplayId: "in-tx", lastRunId: run.id, lastError: null,
+    };
+    const visible = () => db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id))
+      .then((rows) => rows.map((row) => row.sessionDisplayId));
+    // Rolled back with the caller's transaction.
+    await expect(db.transaction(async (tx) => {
+      await state.upsertTaskSession({ ...input, tx: tx as never });
+      throw new Error("caller rolls back");
+    })).rejects.toThrow("caller rolls back");
+    expect(await visible()).toEqual([]);
+    // A failure inside its savepoint leaves the caller's transaction usable; both commit together.
+    await db.transaction(async (tx) => {
+      await expect(tx.transaction(async (sp) => sp.execute(sql`select 1 / 0`))).rejects.toThrow();
+      expect((await state.upsertTaskSession({ ...input, tx: tx as never }))?.sessionDisplayId).toBe("in-tx");
+      expect(await visible()).toEqual([]);
+    });
+    expect(await visible()).toEqual(["in-tx"]);
+    await db.transaction(async (tx) => {
+      expect(await state.clearTaskSessions(companyId, agent.id, { taskKey: issue.id, expectedRunId: run.id, tx: tx as never })).toBe(1);
+      expect(await visible()).toEqual(["in-tx"]);
+    });
+    expect(await visible()).toEqual([]);
+  });
+
+  it("never lets a late write replace or clear a newer run's task session (MER-2581)", async () => {
+    const { companyId, agent, issue, state } = await fixture();
+    const [older] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, invocationSource: "assignment", status: "succeeded",
+      createdAt: new Date("2026-11-18T19:25:00Z"),
+    }).returning();
+    const [newer] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, invocationSource: "assignment", status: "succeeded",
+      createdAt: new Date("2026-11-18T19:29:38Z"),
+    }).returning();
+    const base = { companyId, agentId: agent.id, adapterType: agent.adapterType, taskKey: issue.id, lastError: null };
+    await state.upsertTaskSession({ ...base, sessionParamsJson: { sessionId: "newer" }, sessionDisplayId: "newer", lastRunId: newer.id });
+    const late = { ...base, sessionParamsJson: { sessionId: "older" }, sessionDisplayId: "older", lastRunId: older.id,
+      guard: { refuseNewer: true } };
+    expect(await state.upsertTaskSession(late)).toBeNull();
+    expect(await state.clearTaskSessions(companyId, agent.id, {
+      taskKey: issue.id, expectedRunId: older.id, guard: { refuseNewer: true },
+    })).toBeNull();
+    let [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id));
+    expect(row.sessionDisplayId).toBe("newer");
+    // The run's own row, or an older run's, is still replaced.
+    expect((await state.upsertTaskSession({ ...late, lastRunId: newer.id, sessionDisplayId: "newer-2" }))?.sessionDisplayId).toBe("newer-2");
+    await state.upsertTaskSession({ ...base, sessionParamsJson: { sessionId: "older" }, sessionDisplayId: "older", lastRunId: older.id });
+    expect((await state.upsertTaskSession({ ...late, lastRunId: newer.id, sessionDisplayId: "newer-3" }))?.sessionDisplayId).toBe("newer-3");
+    expect(await state.clearTaskSessions(companyId, agent.id, {
+      taskKey: issue.id, expectedRunId: newer.id, guard: { refuseNewer: true },
+    })).toBe(1);
+    [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent.id));
+    expect(row).toBeUndefined();
+  });
 });
