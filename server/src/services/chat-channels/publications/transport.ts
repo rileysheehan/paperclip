@@ -4,6 +4,7 @@ import { createPhotonPublicationDelivery } from "../imessage-photon/publications
 import { createOutboundAttachments } from "../outbound-attachments.js";
 import { discordMarkdownAttachment } from "../discord/messages.js";
 import { telegramMarkdownAttachment } from "../telegram/messages.js";
+import { isSilentChatPublication, withSilentTelegramDelivery } from "../telegram/silent-delivery.js";
 
 import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
 
@@ -188,7 +189,11 @@ function safeCardForPublication(
   }
 
   async function postSafePublication(input: PublicationTransportInput) {
-    const sent = await postSafePublicationOnce(input);
+    // MER-2787: a silent publication (a turn's post-answer notice) reaches Telegram without a notification sound.
+    const sent = await withSilentTelegramDelivery(
+      input.endpoint.provider === "telegram" && isSilentChatPublication(input.payload),
+      () => postSafePublicationOnce(input),
+    );
     if (input.retireProviderMessageId && sent && typeof sent === "object" && "id" in sent) {
       // Best effort and after delivery only: the new message already carries
       // the content, so failing to remove the placeholder leaves a stale
