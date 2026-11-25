@@ -119,8 +119,12 @@ describe("silent Telegram delivery (MER-2787)", () => {
     expect(form.has("disable_notification")).toBe(false);
   });
 
-  it("refuses an adapter without the Telegram send contract", () => {
-    expect(() => installSilentTelegramDelivery({})).toThrow("Telegram send contract is unavailable");
+  it("leaves an adapter without the Telegram send contract as it is (the notice rings; nothing is refused)", () => {
+    const other = { postMessage: () => undefined };
+    expect(installSilentTelegramDelivery(other)).toBe(false);
+    expect(Object.keys(other)).toEqual(["postMessage"]);
+    expect(installSilentTelegramDelivery(createTelegramAdapter({ botToken: "123:synthetic", userName: "b" })))
+      .toBe(true);
   });
 
   it("the publication payload carries silent only when asked", () => {

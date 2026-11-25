@@ -51,13 +51,16 @@ export function silentTelegramSendPayload(method: string, payload: unknown): unk
 
 type TelegramFetch = (method: string, payload?: unknown, ...rest: unknown[]) => Promise<unknown>;
 
-/** Route every Bot API call of this adapter through `silentTelegramSendPayload`. */
-export function installSilentTelegramDelivery(adapter: object): void {
+/**
+ * Route every Bot API call of this adapter through `silentTelegramSendPayload`. Returns false, changing nothing,
+ * when the adapter has no `telegramFetch` (another adapter build): the notice then rings as before, and the endpoint
+ * itself is never refused over it.
+ */
+export function installSilentTelegramDelivery(adapter: object): boolean {
   const target = adapter as { telegramFetch?: TelegramFetch };
-  if (typeof target.telegramFetch !== "function") {
-    throw new Error("Telegram send contract is unavailable");
-  }
+  if (typeof target.telegramFetch !== "function") return false;
   const telegramFetch = target.telegramFetch.bind(adapter);
   target.telegramFetch = (method, payload, ...rest) =>
     telegramFetch(method, silentTelegramSendPayload(method, payload), ...rest);
+  return true;
 }
