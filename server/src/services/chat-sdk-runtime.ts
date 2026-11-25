@@ -76,6 +76,7 @@ import {
   type TelegramMediaScope,
 } from "./chat-telegram-media-intake.js";
 import { normalizeTelegramRichMessage } from "./chat-telegram-rich-intake.js";
+import { installSilentTelegramDelivery } from "./chat-channels/telegram/silent-delivery.js";
 import {
   captureTelegramGenerationStopped,
   telegramPrivateDraftDestination,
@@ -1534,6 +1535,7 @@ function createProviderAdapter(
         userName: config.userName,
       };
       const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig));
+      installSilentTelegramDelivery(adapter);
       const parser = adapter as unknown as {
         extractAttachments(raw: TelegramRawMessage): Attachment[];
         parseTelegramMessage(
