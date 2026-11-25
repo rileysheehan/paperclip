@@ -14387,6 +14387,8 @@ export function issueService(db: Db) {
                   classification: "external",
                   source: "agent_comment",
                   text: redactedBody,
+                  // MER-2787: the notice is shown and delivered, but it answers nothing, so it must not ring.
+                  ...(isRunNotice ? { silent: true } : {}),
                 }),
                 state: "pending",
                 createdAt: publicationCreatedAt,

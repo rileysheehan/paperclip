@@ -99,6 +99,8 @@ export interface ChatPublicationProjectionInput {
   text: string;
   attachmentIds?: readonly string[] | null;
   progressState?: SafeChatPublicationPayload["progressState"];
+  /** MER-2787: deliver without a notification sound where the provider supports it (Telegram). */
+  silent?: boolean;
   interaction?: {
     id: string;
     card: {
@@ -116,7 +118,10 @@ export interface ChatPublicationProjectionInput {
  * provider-agnostic rendering description; adapters may render it natively or
  * fall back to the already-sanitized text.
  */
-export type ProjectedSafeChatPublicationPayload = SafeChatPublicationPayload;
+export type ProjectedSafeChatPublicationPayload = SafeChatPublicationPayload & {
+  /** MER-2787: set only for a conversation turn's post-answer notice; read by the publication transport. */
+  silent?: true;
+};
 
 export class UnsafeChatPublicationError extends Error {
   constructor(message: string) {
@@ -419,6 +424,7 @@ export function projectSafeChatPublication(
     text: projectSafeChatPublicationText(input.text),
     ...(attachmentIds ? { attachmentIds } : {}),
     ...(input.progressState ? { progressState: input.progressState } : {}),
+    ...(input.silent === true ? { silent: true as const } : {}),
     ...(interaction ?? {}),
   };
 }

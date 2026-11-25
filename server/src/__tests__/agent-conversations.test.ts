@@ -410,6 +410,8 @@ import {
         metadata: expect.objectContaining({ authorizationReason: "allow_chat_run_notice" }) });
       expect(new Date(added.body.createdAt).getTime()).toBeGreaterThanOrEqual(new Date(chatAnswer.createdAt).getTime());
       expect((await pubsFor(added.body.id)).map((p) => [p.endpointId, p.conversationId])).toEqual([[endpoint.id, chat.id]]);
+      // MER-2787: the notice is published, but silently (it answers nothing, so it must not ring).
+      expect((await pubsFor(added.body.id)).map((p) => p.payload)).toEqual([{ text: notice.body, silent: true }]);
       const again = await request(agentApp(chatRun.id)).post(path).send(notice);
       expect([again.status, again.body.details?.code]).toEqual([409, "conversation_notice_exists"]);
 
