@@ -2764,8 +2764,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const issueById = new Map(issueRows.map((row) => [row.id, row]));
       const companyAgents = await listCompanyAgentOrgRows(agent.companyId);
       const dispatcher = await queuedRunDispatcherForAgent(agent, queuedRuns, dependencyReadiness, issueById);
+      // MER-2653: candidates carry only the dispatch-order context keys (QUEUED_RUN_ORDER_CONTEXT_KEYS), not the
+      // wake comment ids the lane is decided by, so read their full context rows.
       const laneRunIds = conversationLane
-        ? await conversationLaneRunIds(db, agent.companyId, queuedRuns)
+        ? await conversationLaneRunIds(db, agent.companyId, await db
+          .select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+          .from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, agent.companyId), inArray(heartbeatRuns.id, queuedRuns.map((run) => run.id)))))
         : new Set<string>();
 
       const claimedRuns: Array<typeof heartbeatRuns.$inferSelect> = [];
