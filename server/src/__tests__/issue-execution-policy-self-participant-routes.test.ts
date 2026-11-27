@@ -25,6 +25,8 @@ const mockHeartbeatService = vi.hoisted(() => ({
   getRun: vi.fn(async () => null),
   getActiveRunForAgent: vi.fn(async () => null),
   cancelRun: vi.fn(async () => null),
+  // 1120's assignment handoff reads the outgoing assignee's queued run (MER-2653).
+  getQueuedAssignmentRunForIssue: vi.fn(async () => null),
 }));
 
 const mockAccessService = vi.hoisted(() => ({
@@ -79,6 +81,11 @@ const mockRunnerGoalService = vi.hoisted(() => ({
 }));
 
 function registerModuleMocks() {
+  // 1120 runs upstream's agent-interaction gate in this route; it is not what this file tests (MER-2653).
+  vi.doMock("../services/agent-interaction-policy.js", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../services/agent-interaction-policy.js")>()),
+    assertAgentInteraction: vi.fn(async () => undefined),
+  }));
   vi.doMock("../services/queued-interaction-response.js", () => ({
     hasQueuedInteractionResponse: vi.fn(async () => false),
   }));

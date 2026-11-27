@@ -186,7 +186,7 @@ describe("runChildProcess withholds server-only authority from the launched chil
     expect(probe.hasPath).toBe(true);
   });
 
-  it("remote (ssh) launch: server-only authority is not in the ssh argv or its env", async () => {
+  it("remote (ssh) launch: server-only authority is not in the ssh argv, its stdin script or its env", async () => {
     const dir = await mkdtemp(path.join(tmpdir(), "mer806-ssh-"));
     try {
       const fakeSsh = path.join(dir, "ssh");
@@ -194,14 +194,29 @@ describe("runChildProcess withholds server-only authority from the launched chil
         fakeSsh,
         `#!${process.execPath}
 const serverOnly = ${JSON.stringify(SERVER_ONLY)};
-const argv = process.argv.slice(2).join(" ");
-process.stdout.write(JSON.stringify({
-  argvNames: serverOnly.filter((n) => argv.toUpperCase().includes(n)),
-  argvValues: argv.includes("synthetic-mer806-server"),
-  envNames: Object.keys(process.env).filter((k) => serverOnly.includes(k.toUpperCase())),
-  argvBearer: argv.includes("synthetic-mer806-run-bearer"),
-  argvProvider: argv.includes("synthetic-mer806-anthropic"),
-}));
+// Since 2026.1120 the remote command travels as one base64 line on stdin (SSH_STDIN_COMMAND), not in argv:
+// judge everything the remote side can read, argv plus the decoded script.
+let buffered = "";
+let done = false;
+function report() {
+  if (done) return;
+  done = true;
+  const line = buffered.split("\\n")[0] ?? "";
+  const script = line ? Buffer.from(line, "base64").toString("utf8") : "";
+  const launch = process.argv.slice(2).join(" ") + "\\n" + script;
+  process.stdout.write(JSON.stringify({
+    argvNames: serverOnly.filter((n) => launch.toUpperCase().includes(n)),
+    argvValues: launch.includes("synthetic-mer806-server"),
+    envNames: Object.keys(process.env).filter((k) => serverOnly.includes(k.toUpperCase())),
+    argvBearer: launch.includes("synthetic-mer806-run-bearer"),
+    argvProvider: launch.includes("synthetic-mer806-anthropic"),
+    stdinScript: script.length > 0,
+  }));
+  process.exit(0);
+}
+process.stdin.on("data", (chunk) => { buffered += chunk; if (buffered.includes("\\n")) report(); });
+process.stdin.on("end", report);
+setTimeout(report, 3000);
 `,
       );
       await chmod(fakeSsh, 0o755);
@@ -231,6 +246,7 @@ process.stdout.write(JSON.stringify({
       expect(probe.envNames).toEqual([]);
       expect(probe.argvBearer).toBe(true);
       expect(probe.argvProvider).toBe(true);
+      expect(probe.stdinScript).toBe(true);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
