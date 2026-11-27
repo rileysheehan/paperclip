@@ -517,7 +517,10 @@ describeEmbeddedPostgres("plugin human comment starts a parked scheduled retry (
       await services.issues.createComment({ issueId, companyId, body: "Any news?", actorUserId: humanUserId });
       expectStillParked(await run(retryRunId), retryBefore);
       expectStillParked(await run(parked), parkedBefore);
-      expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", reason: "comment_delivered_by_run", issueStatus: "in_progress" })]);
+      // 1120: a comment on a task whose run is RUNNING is delivered to that run as a queued comment, so the wake no
+      // longer names it and the decision reads "held by another run". Same outcome: nothing starts (MER-2653).
+      expect(await decisions(issueId)).toEqual([expect.objectContaining({ outcome: "skipped", issueStatus: "in_progress",
+        reason: retryStatus === "queued" ? "comment_delivered_by_run" : "execution_held_by_another_run" })]);
       expect(hooks.promoteCalls).toBe(0);
       await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, retryRunId));
     }
