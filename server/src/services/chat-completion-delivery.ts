@@ -7,7 +7,6 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { chatPublicationRoomKey, resolveChatOriginPublicationBindings } from "./issues.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -257,9 +256,14 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
     // One reply reports results asked from ONE room (MER-2063 phase 3, Vasco's
     // MER-2281 review): the run's own delivery sets the room; a result asked
     // from another room stays pending for its own completion turn.
-    const roomOf = async (task: Issue) => task.originRunId
-      ? chatPublicationRoomKey(await resolveChatOriginPublicationBindings(tx, run.companyId, issueId, task.originRunId))
-      : "";
+    // `./issues.js` is loaded here, at use, never at module load (MER-3010): run-dispatch's postgres adapter imports
+    // this module while run-dispatch/index is still evaluating, and on 2026.1203 a static issues.js import here
+    // reaches execution-recovery-attempt before run-dispatch's re-exports exist (TDZ, the server never starts).
+    const roomOf = async (task: Issue) => {
+      if (!task.originRunId) return "";
+      const { chatPublicationRoomKey, resolveChatOriginPublicationBindings } = await import("./issues.js");
+      return chatPublicationRoomKey(await resolveChatOriginPublicationBindings(tx, run.companyId, issueId, task.originRunId));
+    };
     const ordered = [...rows].sort((a, b) => Number(!initialIds.includes(a.delivery.id)) - Number(!initialIds.includes(b.delivery.id)));
     let room: string | null = null;
     for (const { delivery } of ordered) {
