@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import path from "node:path";
 import request from "supertest";
-import { and, asc, desc, eq, like, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, companySecretBindings, companySecrets, companies, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
 import { chatChannelService, type ChatChannelServiceOptions } from "../../services/chat-channels.js";
@@ -16,6 +16,7 @@ vi.mock("@chat-adapter/telegram", async (importOriginal) => {
   return candidate ? import(/* @vite-ignore */ candidate) : importOriginal();
 });
 import { issueService } from "../../services/issues.js";
+import { heartbeatService } from "../../services/heartbeat.js";
 import { getExternalChannelBindingSummary } from "../../services/chat-channel-binding.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { TELEGRAM_CALLBACK_DATA_LIMIT_BYTES, telegramChatSdkCallbackData } from "../../services/chat-interaction-publications.js";
@@ -29,7 +30,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
   let db!: TestDb;
   beforeAll(() => { db = h.db; });
   const gh = createGitHubHarness(h);
-  const { retireFixtureState, seedCompany, readChatConversationsByEndpointId, readChatEndpointsById, readChatDeliveriesByEndpointId, readChatActionsById, readChatPublicationsByEndpointId, readChatPublicationsById, readIssuesByCompanyId, readChatPublicationsByCommentId, readChatPublicationsByIdempotencyKey, receiptBackedWakeup, createService, retirePublicationFixture, chatWakeContext, addSelectedChatFinal, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTelegramEndpoint, deliverMessage } = h;
+  const { retireFixtureState, seedCompany, readChatConversationsByEndpointId, readChatEndpointsById, readChatDeliveriesByEndpointId, readChatActionsById, readChatPublicationsByEndpointId, readChatPublicationsById, readIssuesByCompanyId, readChatPublicationsByCommentId, readChatPublicationsByIdempotencyKey, receiptBackedWakeup, createService, retirePublicationFixture, chatWakeContext, addSelectedChatFinal, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTelegramEndpoint, deliverMessage, readHeartbeatRunsById } = h;
   const { configuredGitHubEndpoint } = gh;
 
   async function telegramConfirmationRecoveryFixture(decision: "accept" | "reject" = "accept") {
@@ -672,6 +673,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
             command: "new",
             description: "Start a new task after the current one",
           },
+          { command: "stop", description: "Stop the current turn" },
           {
             command: "close",
             description: "Close the active chat conversation",
@@ -4960,5 +4962,146 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
           ),
         ),
     ).toHaveLength(0);
+  });
+
+  // MER-2063 (2026-11-14, Vasco MER-2461): a /stop sent while the turn showed "queued" answered "Nothing is running"
+  // and the turn ran later anyway, because a queued run does not hold the issue's executionRunId until it starts.
+  // The fallback stops only a run woken by this person's own earlier Telegram message in this conversation.
+  // Vasco MER-2525: Telegram message ids are ordered only within one chat. A basic group that migrates to a supergroup
+  // keeps this conversation, so a turn from the old group must still be stopped by a /stop from the new one, whatever
+  // the two numbers are (old 91, new 2), while same-chat ordering still protects a newer turn after migration.
+  it.each(["earlier_message", "delayed_stop", "after_migration", "after_migration_late_membership", "after_migration_delayed"] as const)("Telegram /stop and a still-queued turn: %s", async (scenario) => {
+    const fixture = await seedCompany();
+    const heartbeat = heartbeatService(db);
+    // The factory wraps this real cancellation in a vi.fn spy, so the test also asserts which runs it was asked to stop.
+    const { callbacks, cancelRun, endpoint, service } = await configuredTelegramEndpoint(fixture, {
+      cancelRun: (runId, reason, options) => heartbeat.cancelRun(runId, reason, options),
+    });
+    const group = scenario.startsWith("after_migration");
+    const oldChat = "-5546433913", newChat = "-1004415501660", dmChat = "77227722";
+    let currentChat = group ? oldChat : dmChat;
+    try {
+      if (group) {
+        await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, endpoint.id));
+        await db.insert(chatEndpointResources).values({
+          companyId: fixture.companyId, endpointId: endpoint.id, type: "chat", providerResourceId: oldChat,
+          label: "Telegram stop group", availability: "available", enabled: true,
+        });
+      }
+      const send = (id: number, text: string) => {
+        const thread = group
+          ? makeThread({ channelId: `telegram:${currentChat}`, id: `telegram:${currentChat}`, name: "Telegram stop group" })
+          : makeThread({ channelId: dmChat, id: `telegram:${dmChat}`, isDM: true, name: "Telegram stop user" });
+        return deliverMessage({
+          callbacks, endpointId: endpoint.id, provider: "telegram", thread: thread.thread,
+          message: makeMessage({ id: group ? `${currentChat}:${id}` : String(id), text, userId: "77227722", mentioned: group,
+            raw: { message_id: id, date: Math.floor(Date.now() / 1_000),
+              chat: group
+                ? { id: Number(currentChat), type: currentChat === oldChat ? "group" : "supergroup", title: "Telegram stop group" }
+                : { id: Number(dmChat), type: "private", username: "stop_user" } } }),
+          trigger: group ? "mention" : "direct_message",
+        });
+      };
+      const migrate = async () => {
+        const response = await service.handleWebhook(endpoint.publicId, "telegram", new Request("https://paperclip.example/telegram", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ update_id: 46, message: { message_id: 95, date: Math.floor(Date.now() / 1_000),
+            chat: { id: Number(oldChat), type: "group", title: "Telegram stop group" }, migrate_to_chat_id: Number(newChat) } }),
+        }));
+        expect(response.status).toBe(202);
+        currentChat = newChat;
+      };
+      await send(80, "hello");
+      const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
+      const providerAccountId = (await service.get(endpoint.id)).providerAccountId;
+      const principal = await db.select().from(chatExternalPrincipals).where(and(
+        eq(chatExternalPrincipals.companyId, fixture.companyId), eq(chatExternalPrincipals.provider, "telegram"),
+        eq(chatExternalPrincipals.providerAccountId, providerAccountId ?? "unknown"), eq(chatExternalPrincipals.externalId, "77227722"),
+      )).then((rows) => rows[0]);
+      if (!conversation || !principal) throw new Error("Expected Telegram stop conversation and principal");
+      const intent = await service.createLinkIntent(endpoint.id, principal.id, 1_800);
+      const token = new URL(intent.confirmationUrl).searchParams.get("token");
+      if (!token) throw new Error("Expected Telegram identity-link token");
+      await service.confirmIdentityLink(token, "owner-user");
+      // after_migration: the turn is message 91 in the old group; the group migrates; the /stop is message 2 in the
+      // new supergroup. after_migration_delayed: the group migrates first; the turn is message 5 in the supergroup and
+      // a delayed /stop sent before it (3) is only processed now.
+      if (scenario === "after_migration_delayed") await migrate();
+      const turnId = scenario === "after_migration_delayed" ? 5 : 91;
+      await send(turnId, "Start a long answer");
+      if (scenario === "after_migration" || scenario === "after_migration_late_membership") await migrate();
+      if (scenario === "after_migration_late_membership") {
+        // Vasco MER-2578: an old-group membership update sent before the migration (update 45 < 46), e.g. a bot
+        // promotion, is only applied now. It is keyed to the old chat, so it is not stale against the migration, and
+        // it used to replace the old resource's metadata and erase `migratedTo`.
+        const late = await service.handleWebhook(endpoint.publicId, "telegram", new Request("https://paperclip.example/telegram", {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ update_id: 45, my_chat_member: {
+            chat: { id: Number(oldChat), type: "group", title: "Telegram stop group" },
+            new_chat_member: { status: "administrator" } } }),
+        }));
+        expect(late.status).toBe(202);
+        const [oldResource] = await db.select().from(chatEndpointResources).where(and(
+          eq(chatEndpointResources.endpointId, endpoint.id), eq(chatEndpointResources.providerResourceId, oldChat)));
+        expect(oldResource?.metadata).toMatchObject({ source: "my_chat_member", memberStatus: "administrator", migratedTo: newChat });
+      }
+      if (group) {
+        const [migrated] = await readChatConversationsByEndpointId(endpoint.id);
+        expect(migrated).toMatchObject({ id: conversation.id, issueId: conversation.issueId, externalThreadId: `telegram:${newChat}` });
+      }
+      const inbound = await db.select().from(chatMessageLinks).where(and(
+        eq(chatMessageLinks.endpointId, endpoint.id), eq(chatMessageLinks.direction, "inbound"),
+      ));
+      const turnLink = inbound.find((row) => row.providerMessageId.split(":").at(-1) === String(turnId));
+      expect(turnLink?.commentId, JSON.stringify(inbound.map((row) => [row.providerMessageId, row.commentId]))).toBeTruthy();
+      // Only the fixture runs below wait: settle whatever the admitted messages started.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, fixture.companyId), inArray(heartbeatRuns.status, ["queued", "running"])));
+      await db.update(issues).set({ executionRunId: null, status: "in_progress", updatedAt: new Date() }).where(eq(issues.id, conversation.issueId));
+      const chatRunId = randomUUID(), boardRunId = randomUUID();
+      await db.insert(heartbeatRuns).values([
+        { id: chatRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt: new Date(Date.now() - 60_000),
+          contextSnapshot: { issueId: conversation.issueId, source: "chat:telegram", chatConversationId: conversation.id, wakeCommentId: turnLink!.commentId } },
+        // A newer board-origin run on the same task must never be the one stopped.
+        { id: boardRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt: new Date(Date.now() - 1_000),
+          contextSnapshot: { issueId: conversation.issueId, source: "issue.update", wakeReason: "issue_assigned" } },
+      ]);
+      // earlier_message: the /stop (92) follows the turn's message (91) in Telegram's own order.
+      // delayed_stop: the /stop (90) was sent before message 91 but is only processed now; it must not stop that turn.
+      const stopId = { earlier_message: 92, delayed_stop: 90, after_migration: 2, after_migration_late_membership: 2, after_migration_delayed: 3 }[scenario];
+      await send(stopId, "/stop");
+      const runOf = async (id: string) => {
+        const [run] = await readHeartbeatRunsById(id);
+        if (!run) throw new Error(`Expected heartbeat run ${id}`);
+        return run;
+      };
+      // Not stopped by /stop: a freed slot may let the scheduler start (and here fail) the run, which is not a stop.
+      const notStopped = async (id: string) => {
+        const run = await runOf(id);
+        expect(run.status).not.toBe("cancelled");
+        expect(run.errorCode ?? null).not.toBe("chat_session_stopped");
+      };
+      if (scenario === "earlier_message" || scenario === "after_migration" || scenario === "after_migration_late_membership") {
+        await vi.waitFor(async () => expect((await runOf(chatRunId)).status).toBe("cancelled"));
+        expect((await runOf(chatRunId)).errorCode).toBe("chat_session_stopped");
+        await notStopped(boardRunId);
+        // The stop targeted exactly the turn's run, once.
+        expect(cancelRun.mock.calls.map((call) => call[0])).toEqual([chatRunId]);
+        await service.processPendingPublications();
+        const texts = (await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n");
+        expect(texts).not.toContain("Nothing is running");
+        expect(texts).toMatch(/stopped/i);
+      } else {
+        await vi.waitFor(async () => expect((await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n"))
+          .toContain("Nothing is running"));
+        await notStopped(chatRunId);
+        await notStopped(boardRunId);
+        // No cancellation was requested for any run.
+        expect(cancelRun).not.toHaveBeenCalled();
+      }
+    } finally {
+      await heartbeat.drainActiveRunExecutions?.();
+      await service.shutdown();
+    }
   });
 });
