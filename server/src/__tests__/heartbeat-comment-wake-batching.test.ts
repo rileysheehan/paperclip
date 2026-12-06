@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   authUsers,
+  activityLog,
   agentWakeupRequests,
   chatActions,
   chatConversations,
@@ -33,6 +34,7 @@ import {
 } from "@paperclipai/db";
 import { runningProcesses } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { recoveryService } from "../services/recovery/service.ts";
 import { hasPendingNativeChildCompletion } from "../services/native-runtime/native-child-completion-delivery.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { isRetiredExternalChatQuestionSource, questionResponseDeliveryService } from "../services/question-response-delivery.js";
@@ -3311,6 +3313,121 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
       await gateway.close();
     }
   }, 20_000);
+
+  // MER-3066: the MER-2111 incidents. A run settled the issue to Backlog under its
+  // own run id; another agent's handoff reopened it to Todo and commented. The
+  // recovery pass ran on the reopen before the comment's wake existed. Before the
+  // fix it created a disposition repair whose wake then coalesced into the
+  // comment's run, so the comment was admitted in repair mode.
+  it.each([
+    ["settled Backlog, reopened by a handoff", "backlog", "ordinary"],
+    ["control: the run wrote no status", null, "repair"],
+  ] as const)("admits the reopen's comment with the right context: %s (MER-3066)", async (_label, recorded, expected) => {
+    const gateway = await createControlledGatewayServer();
+    const companyId = randomUUID(), agentId = randomUUID(), handoffAgentId = randomUUID(), issueId = randomUUID();
+    const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+    const heartbeat = heartbeatService(db);
+    try {
+      await db.insert(companies).values(wakeCompanyRow(companyId, issuePrefix));
+      await grantFixtureWorkspaceAccess(companyId, ["responsible-user"]);
+      await db.insert(agents).values({ ...wakeGatewayAgentRow(agentId, companyId, "Owner Agent", gateway),
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+      await db.insert(agents).values({ id: handoffAgentId, companyId, name: "Chief of staff", role: "general",
+        status: "idle", adapterType: "process", adapterConfig: {}, runtimeConfig: {}, permissions: {} });
+      await db.insert(issues).values({ ...wakeIssueRow(issueId, companyId, "Settled then handed back", agentId, issuePrefix),
+        status: recorded ?? "in_progress" });
+      // Unrelated work holds the owner's only run slot, so the comment's run is
+      // still queued when the repair wake arrives (as at 15:49:56.307-.466).
+      const otherIssueId = randomUUID();
+      await db.insert(issues).values({ ...wakeIssueRow(otherIssueId, companyId, "Unrelated work", agentId, issuePrefix),
+        issueNumber: 2, identifier: `${issuePrefix}-2` });
+      const unrelatedRun = await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+        payload: { issueId: otherIssueId }, requestedByActorType: "system", requestedByActorId: null,
+        contextSnapshot: { issueId: otherIssueId, taskId: otherIssueId, wakeReason: "issue_assigned" } });
+      await waitFor(() => gateway.getAgentPayloads().length === 1);
+      // The unrelated run reports on its own issue, so it needs no follow-up run.
+      await db.insert(issueComments).values({ companyId, issueId: otherIssueId, authorAgentId: agentId,
+        createdByRunId: unrelatedRun!.id, body: "Unrelated progress." });
+      const startedAt = new Date(Date.now() - 10 * 60_000);
+      const [source] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation",
+        triggerDetail: "system", status: "succeeded", runtimeMode: "legacy", issueId, startedAt,
+        finishedAt: new Date(startedAt.getTime() + 5 * 60_000), createdAt: startedAt,
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" } }).returning();
+      if (recorded) {
+        await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId, runId: source.id,
+          action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date(startedAt.getTime() + 4 * 60_000),
+          details: { status: recorded, _previous: { status: "in_progress" }, source: "comment" } });
+      }
+      // The handoff: another agent reopens the issue, then comments on it.
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+      await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: handoffAgentId, agentId: handoffAgentId,
+        action: "issue.updated", entityType: "issue", entityId: issueId,
+        details: { status: "todo", _previous: { status: recorded ?? "in_progress" }, source: "comment" } });
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorAgentId: handoffAgentId,
+        body: "Fresh handoff: please review the new evidence." }).returning();
+      let commented = false;
+      const wakeComment = async () => {
+        if (commented) return;
+        commented = true;
+        await heartbeat.wakeup(agentId, {
+          source: "automation", triggerDetail: "system", reason: "issue_commented",
+          payload: { issueId, commentId: comment.id, mutation: "comment" },
+          requestedByActorType: "agent", requestedByActorId: handoffAgentId,
+          contextSnapshot: { issueId, taskId: issueId, commentId: comment.id, wakeCommentId: comment.id,
+            source: "issue.comment", wakeReason: "issue_commented" },
+        });
+      };
+      // The recovery pass runs on the reopen. If it schedules a repair, the
+      // comment's wake is admitted first (the incidents' order), then the repair.
+      const recovery = recoveryService(db, {
+        enqueueWakeup: async (target, opts) => {
+          if (opts?.reason === "issue_disposition_repair") await wakeComment();
+          return heartbeat.wakeup(target, opts as Parameters<typeof heartbeat.wakeup>[1]);
+        },
+      });
+      await recovery.reconcileStrandedAssignedIssues({ companyId, issueId });
+      await wakeComment();
+      const issueRuns = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))
+        .filter(run => run.id !== source.id && (run.contextSnapshot as Record<string, unknown>)?.issueId === issueId);
+      // Admission, before anything runs: one owner run for this issue, and the
+      // wake and recovery records for this issue only (the unrelated issue's
+      // own run may get its own, genuine, repair after it ends).
+      const runs = await issueRuns();
+      expect(runs.map(run => run.status)).toEqual(["queued"]);
+      const context = runs[0].contextSnapshot as Record<string, unknown>;
+      const wakes = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .filter(w => (w.payload as Record<string, unknown> | null)?.issueId === issueId);
+      const actions = (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, companyId)))
+        .filter(a => a.sourceIssueId === issueId);
+      gateway.releaseFirstWait();
+      await waitFor(() => gateway.getAgentPayloads().some(payload => payload.idempotencyKey === runs[0].id), 20_000);
+      const wake = await readGatewayWakePayload(gateway.getAgentPayloads().find(payload => payload.idempotencyKey === runs[0].id)!);
+      const isRepairWake = (w: typeof wakes[number]) => w.reason === "issue_disposition_repair"
+        || Boolean(w.idempotencyKey?.startsWith("issue_disposition_repair:"));
+      // Either way the exact source comment reaches the owner's one run.
+      expect(context).toMatchObject({ issueId, commentId: comment.id });
+      expect(wake).toMatchObject({ commentIds: [comment.id], latestCommentId: comment.id });
+      if (expected === "ordinary") {
+        expect(context.wakeReason).toBe("issue_commented");
+        for (const key of ["retryReason", "recoveryActionId", "legacyDispositionEpisode", "dispositionRepairSourceRunId",
+          "dispositionRepairAttempt", "dispositionRepairFingerprint", "retryOfRunId"]) expect(context).not.toHaveProperty(key);
+        expect(wake).toMatchObject({ reason: "issue_commented" });
+        expect(wakes.filter(isRepairWake)).toHaveLength(0);
+        expect(wakes.filter(w => w.runId === runs[0].id)).toHaveLength(1);
+        expect(actions.filter(a => a.kind === "deliberate_wait_without_target")).toHaveLength(0);
+      } else {
+        // Genuine missing disposition: the repair still happens, attempt 1, from this source.
+        expect(context).toMatchObject({ wakeReason: "issue_disposition_repair", dispositionRepairSourceRunId: source.id,
+          legacyDispositionEpisode: { id: source.id, attempt: 1, maxAttempts: 2 } });
+        expect(wakes.filter(isRepairWake).map(w => [w.status, w.runId])).toEqual([["coalesced", runs[0].id]]);
+        expect(actions.filter(a => a.kind === "deliberate_wait_without_target")).toMatchObject([{ attemptCount: 1 }]);
+      }
+    } finally {
+      gateway.releaseFirstWait();
+      await heartbeat.drainActiveRunExecutions();
+      await gateway.close();
+    }
+  }, 30_000);
 
   it("fails a deferred wake whose agent no longer exists, then still promotes the next queued wake", async () => {
     const companyId = randomUUID();

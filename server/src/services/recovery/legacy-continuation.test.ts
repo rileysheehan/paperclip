@@ -49,4 +49,33 @@ describe("legacy continuation authority", () => {
   it("leaves native finalization to its own authority", () => {
     expect(decideLegacyContinuation({ ...input, run: { ...input.run, runtimeMode: "native" } }).kind).toBe("skip");
   });
+  // MER-3066: a fresh handoff reopened a run that had recorded its own disposition.
+  it.each(["backlog", "blocked", "in_review", "done", "cancelled"])("credits the run's own recorded %s after a reopen to todo", recorded => {
+    for (const status of ["todo", "in_progress"]) {
+      expect(decideLegacyContinuation({ ...input, issue: { ...input.issue!, status }, runRecordedStatus: recorded }))
+        .toEqual({ kind: "skip", reason: "recorded_disposition" });
+    }
+  });
+  it.each([undefined, null, "", "todo", "in_progress"])("still repairs when the run's recorded status is %j", recorded => {
+    for (const status of ["todo", "in_progress"]) {
+      expect(decideLegacyContinuation({ ...input, issue: { ...input.issue!, status }, runRecordedStatus: recorded }))
+        .toEqual(decideLegacyContinuation({ ...input, issue: { ...input.issue!, status } }));
+      expect(decideLegacyContinuation({ ...input, issue: { ...input.issue!, status }, runRecordedStatus: recorded }))
+        .toMatchObject({ kind: "enqueue", nextAttempt: 1 });
+    }
+  });
+  it("changes no other verdict when no recorded status is supplied", () => {
+    const statuses = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
+    const gates = ["stopped", "paused", "budgetBlocked", "pendingWait", "activeExecution", "ownedLifecycle", "conversation"] as const;
+    for (const status of statuses) for (const gate of [null, ...gates]) {
+      const base = { ...input, issue: { ...input.issue!, status }, gates: gate ? { ...input.gates, [gate]: true } : input.gates };
+      expect(decideLegacyContinuation({ ...base, runRecordedStatus: null })).toEqual(decideLegacyContinuation(base));
+    }
+  });
+  it("keeps every earlier gate ahead of the recorded disposition", () => {
+    expect(decideLegacyContinuation({ ...input, run: { ...input.run, status: "failed" }, runRecordedStatus: "backlog" }))
+      .toEqual({ kind: "skip", reason: "run_not_successful" });
+    expect(decideLegacyContinuation({ ...input, issue: { ...input.issue!, assigneeAgentId: "other" }, runRecordedStatus: "backlog" }))
+      .toEqual({ kind: "skip", reason: "owner_changed" });
+  });
 });

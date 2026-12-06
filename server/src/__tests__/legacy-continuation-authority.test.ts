@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -350,5 +350,122 @@ describe("legacy continuation persisted authority", () => {
     expect(await f.runs()).toHaveLength(2);
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
     expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1 } });
+  });
+
+  // MER-3066: a fresh handoff reopens an issue whose last run had recorded its
+  // own disposition. The reopen's wake is the continuation; the settled run is
+  // not a repair source. Genuine missing dispositions still repair.
+  describe("credits the source run's own recorded disposition (MER-3066)", () => {
+    const minute = 60_000;
+    async function settled(f: Awaited<ReturnType<typeof fixture>>) {
+      const startedAt = new Date(Date.now() - 10 * minute);
+      await db.update(heartbeatRuns).set({ startedAt, finishedAt: new Date(Date.now() - 5 * minute) }).where(eq(heartbeatRuns.id, f.runId));
+      return startedAt;
+    }
+    async function write(f: Awaited<ReturnType<typeof fixture>>, details: Record<string, unknown>, opts: {
+      runId?: string | null; actorType?: string; actorId?: string; issueId?: string; at?: Date; action?: string } = {}) {
+      await db.insert(activityLog).values({ companyId: f.companyId, actorType: opts.actorType ?? "agent",
+        actorId: opts.actorId ?? f.agentId, agentId: (opts.actorType ?? "agent") === "agent" && !opts.actorId ? f.agentId : null,
+        runId: opts.runId === undefined ? f.runId : opts.runId, action: opts.action ?? "issue.updated", entityType: "issue",
+        entityId: opts.issueId ?? f.issueId, details, ...(opts.at ? { createdAt: opts.at } : {}) });
+    }
+    async function reopen(f: Awaited<ReturnType<typeof fixture>>, status = "todo") {
+      // Another agent's handoff: no run of the source, a deliberate actor.
+      await db.update(issues).set({ status }).where(eq(issues.id, f.issueId));
+      await write(f, { status, _previous: { status: "backlog" } }, { runId: null, actorId: randomUUID() });
+    }
+    async function expectNoRepair(f: Awaited<ReturnType<typeof fixture>>) {
+      expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
+      await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      expect(await f.runs()).toHaveLength(1);
+      expect(await f.actions()).toHaveLength(0);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
+    }
+    async function expectRepair(f: Awaited<ReturnType<typeof fixture>>) {
+      expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("queued");
+      const repairs = (await f.runs()).filter(r => r.wakeupRequestId);
+      expect(repairs).toHaveLength(1);
+      const repair = repairs[0];
+      expect(repair.contextSnapshot).toMatchObject({ wakeReason: "issue_disposition_repair",
+        dispositionRepairSourceRunId: f.runId, legacyDispositionEpisode: { id: f.runId, attempt: 1, maxAttempts: 2 } });
+      expect(await f.actions()).toMatchObject([{ kind: "deliberate_wait_without_target", status: "active", attemptCount: 1 }]);
+      expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBeNull();
+      return repair;
+    }
+
+    it.each(["backlog", "blocked", "in_review"])("a run that recorded %s and was then reopened to todo by a handoff is not repaired", async recorded => {
+      const f = await fixture();
+      await settled(f);
+      await write(f, { status: recorded, _previous: { status: "in_progress" } });
+      await db.update(issues).set({ status: recorded }).where(eq(issues.id, f.issueId));
+      await reopen(f);
+      await expectNoRepair(f);
+    });
+    it("credits the run's last status write, also when the reopen is to in_progress and an older platform write predates the run", async () => {
+      const f = await fixture();
+      const startedAt = await settled(f);
+      await write(f, { status: "todo" }, { runId: null, actorType: "system", actorId: "heartbeat", at: new Date(startedAt.getTime() - minute) });
+      await write(f, { status: "in_progress" }, { at: new Date(startedAt.getTime() + minute) });
+      await write(f, { status: "backlog" }, { at: new Date(startedAt.getTime() + 2 * minute) });
+      await reopen(f, "in_progress");
+      await expectNoRepair(f);
+    });
+
+    it("control: a run that wrote no status still gets its repair", async () => {
+      const f = await fixture();
+      await settled(f);
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+      await expectRepair(f);
+    });
+    it.each([
+      ["only a non-status change", [{ title: "Renamed" }]],
+      ["only in_progress", [{ status: "in_progress" }]],
+      ["only todo", [{ status: "todo" }]],
+      ["in_review and then in_progress (the last write wins)", [{ status: "in_review" }, { status: "in_progress" }]],
+    ] as const)("control: a run that wrote %s still gets its repair", async (_label, writes) => {
+      const f = await fixture();
+      const startedAt = await settled(f);
+      let at = startedAt.getTime();
+      for (const details of writes) await write(f, { ...details }, { at: new Date(at += minute) });
+      await reopen(f);
+      await expectRepair(f);
+    });
+    it("control: a platform status write during the run supersedes the run's own write, even when logged before it", async () => {
+      const f = await fixture();
+      const startedAt = await settled(f);
+      // The invariant lifts a self-block behind the live run; its row can land before the agent's own row.
+      await write(f, { status: "in_progress", previousStatus: "blocked", violation: "blocked_with_live_run", source: "issue.assigned_work_invariant" },
+        { runId: null, actorType: "system", actorId: "system", at: new Date(startedAt.getTime() + minute) });
+      await write(f, { status: "blocked", _previous: { status: "in_progress" } }, { at: new Date(startedAt.getTime() + minute + 100) });
+      await expectRepair(f);
+    });
+    it.each(["another run of the same agent", "the same run on another issue", "another actor under the same run id", "a non-update action"])(
+      "control: a recorded backlog from %s is not credited", async variant => {
+        const f = await fixture();
+        await settled(f);
+        if (variant === "another run of the same agent") {
+          const [other] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, invocationSource: "on_demand",
+            status: "succeeded", runtimeMode: "legacy", contextSnapshot: { issueId: f.issueId }, createdAt: new Date(Date.now() - 60 * minute),
+            startedAt: new Date(Date.now() - 60 * minute), finishedAt: new Date(Date.now() - 59 * minute) }).returning();
+          await write(f, { status: "backlog" }, { runId: other.id });
+        }
+        if (variant === "the same run on another issue") {
+          const [otherIssue] = await db.insert(issues).values({ companyId: f.companyId, title: "Unrelated", status: "backlog", assigneeAgentId: f.agentId }).returning();
+          await write(f, { status: "backlog" }, { issueId: otherIssue.id });
+        }
+        if (variant === "another actor under the same run id") await write(f, { status: "backlog" }, { actorId: randomUUID() });
+        if (variant === "a non-update action") await write(f, { status: "backlog" }, { action: "issue.checked_out" });
+        await reopen(f);
+        await expectRepair(f);
+      });
+    it("control: a genuine outstanding repair stays admissible at dispatch, and a handoff comment does not change that", async () => {
+      const f = await fixture();
+      await settled(f);
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+      const repair = await expectRepair(f);
+      await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorAgentId: f.agentId, body: "Handoff note" });
+      expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBeNull();
+      expect((await f.actions())[0].attemptCount).toBe(1);
+    });
   });
 });

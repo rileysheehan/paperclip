@@ -6,6 +6,12 @@ export interface LegacyContinuationInput {
   issue: { id: string; companyId: string; status: string; assigneeAgentId: string | null; assigneeUserId?: string | null } | null;
   agent: { id: string; companyId: string; status: string } | null;
   episode: LegacyDispositionEpisode;
+  /**
+   * The source run's own last applicable status write for this issue
+   * (readRunRecordedDisposition). Null when it wrote none, or when a platform
+   * status write since the run started may have superseded it.
+   */
+  runRecordedStatus?: string | null;
   gates: {
     stopped: boolean;
     paused: boolean;
@@ -69,6 +75,12 @@ export function decideLegacyContinuation(input: LegacyContinuationInput):
   if (!issue || !agent || issue.companyId !== run.companyId || agent.companyId !== run.companyId || agent.id !== run.agentId) return { kind: "skip", reason: "invalid_binding" };
   if (issue.assigneeAgentId !== run.agentId || issue.assigneeUserId) return { kind: "skip", reason: "owner_changed" };
   if (!["todo", "in_progress"].includes(issue.status)) return { kind: "skip", reason: "recorded_disposition" };
+  // The run recorded its own disposition; a later reopen by someone else (a
+  // handoff to todo) brings its own wake and must not make this settled run a
+  // repair source (MER-3066).
+  if (input.runRecordedStatus && !["todo", "in_progress"].includes(input.runRecordedStatus)) {
+    return { kind: "skip", reason: "recorded_disposition" };
+  }
   for (const [blocked, reason] of [
     [gates.stopped, "stopped"], [gates.paused, "paused"],
     [gates.budgetBlocked, "budget_blocked"], [gates.pendingWait, "durable_wait"],
