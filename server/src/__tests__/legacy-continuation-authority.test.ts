@@ -467,5 +467,14 @@ describe("legacy continuation persisted authority", () => {
       expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBeNull();
       expect((await f.actions())[0].attemptCount).toBe(1);
     });
+    it("rollout caveat: a repair queued before the fix for a now-credited source is refused at dispatch", async () => {
+      const f = await fixture();
+      await settled(f);
+      await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+      // Old code: the repair is scheduled while the run's backlog write is not yet on record.
+      const repair = await expectRepair(f);
+      await write(f, { status: "backlog" });
+      expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBe("recorded_disposition");
+    });
   });
 });
