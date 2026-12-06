@@ -4090,6 +4090,7 @@ export function recoveryService(
     state: Awaited<ReturnType<typeof collectDispositionRepairSourceState>>,
     episode: LegacyDispositionEpisode,
     dispatchRunId?: string,
+    options: { creditRecordedDisposition?: boolean } = {},
   ) {
     const source = await readLegacyDispositionSource(db, { companyId: issue.companyId, issueId: issue.id, runId });
     if (source.kind === "skip") return source.decision;
@@ -4110,8 +4111,14 @@ export function recoveryService(
       getLatestIssueRun(issue.companyId, issue.id),
       hasPersistedDurableWaitPath(issue, run),
       parseObject(context.paperclipWorkspace).mode === "shared_workspace" ? healthyOpenChildIssues(issue, true) : Promise.resolve([]),
-      readRunRecordedDisposition(db, { companyId: issue.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId,
-        since: run.startedAt ?? run.createdAt }),
+      // Only a new repair is gated on the run's own recorded disposition. The
+      // dispatch re-check of an already scheduled slot keeps its prior rule: a
+      // repair may have coalesced into a run carrying fresh input, and its
+      // source's activity row can commit after the status (MER-3066).
+      options.creditRecordedDisposition
+        ? readRunRecordedDisposition(db, { companyId: issue.companyId, issueId: issue.id, runId: run.id, agentId: run.agentId,
+          since: run.startedAt ?? run.createdAt })
+        : Promise.resolve(null),
     ]);
     const ownsRepair = active?.kind === "deliberate_wait_without_target" && active.ownerType === "agent";
     return decideLegacyContinuation({
@@ -4202,7 +4209,8 @@ export function recoveryService(
     });
     if (episode) {
       if (!latestRun) return "skipped";
-      const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode);
+      const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode, undefined,
+        { creditRecordedDisposition: true });
       if (decision.kind === "skip") return "skipped";
       state.fingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
     }

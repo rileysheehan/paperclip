@@ -3320,9 +3320,13 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
   // fix it created a disposition repair whose wake then coalesced into the
   // comment's run, so the comment was admitted in repair mode.
   it.each([
-    ["settled Backlog, reopened by a handoff", "backlog", "ordinary"],
-    ["control: the run wrote no status", null, "repair"],
-  ] as const)("admits the reopen's comment with the right context: %s (MER-3066)", async (_label, recorded, expected) => {
+    ["settled Backlog, reopened by a handoff", "backlog", "ordinary", "plain"],
+    ["Backlog after an earlier platform lift of a self-block", "backlog", "ordinary", "lift_then_backlog"],
+    ["control: the run wrote no status", null, "repair", "plain"],
+    // Backlog committed before the reopen, its activity row only after the
+    // repair coalesced into the comment's run: today's repair, never a cancel.
+    ["split write: the Backlog receipt is logged after the repair coalesced", "backlog", "repair", "late_receipt"],
+  ] as const)("admits the reopen's comment with the right context: %s (MER-3066)", async (_label, recorded, expected, shape) => {
     const gateway = await createControlledGatewayServer();
     const companyId = randomUUID(), agentId = randomUUID(), handoffAgentId = randomUUID(), issueId = randomUUID();
     const issuePrefix = `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
@@ -3353,11 +3357,21 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
         triggerDetail: "system", status: "succeeded", runtimeMode: "legacy", issueId, startedAt,
         finishedAt: new Date(startedAt.getTime() + 5 * 60_000), createdAt: startedAt,
         contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" } }).returning();
-      if (recorded) {
+      const ownReceipt = async () => {
+        if (!recorded) return;
         await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId, runId: source.id,
           action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date(startedAt.getTime() + 4 * 60_000),
           details: { status: recorded, _previous: { status: "in_progress" }, source: "comment" } });
+      };
+      if (shape === "lift_then_backlog") {
+        await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: agentId, agentId, runId: source.id,
+          action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date(startedAt.getTime() + 60_000),
+          details: { status: "blocked", _previous: { status: "in_progress" } } });
+        await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "system", agentId,
+          action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: new Date(startedAt.getTime() + 2 * 60_000),
+          details: { status: "in_progress", previousStatus: "blocked", violation: "blocked_with_live_run", source: "issue.assigned_work_invariant" } });
       }
+      if (shape !== "late_receipt") await ownReceipt();
       // The handoff: another agent reopens the issue, then comments on it.
       await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
       await db.insert(activityLog).values({ companyId, actorType: "agent", actorId: handoffAgentId, agentId: handoffAgentId,
@@ -3387,6 +3401,7 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
       });
       await recovery.reconcileStrandedAssignedIssues({ companyId, issueId });
       await wakeComment();
+      if (shape === "late_receipt") await ownReceipt();
       const issueRuns = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)))
         .filter(run => run.id !== source.id && (run.contextSnapshot as Record<string, unknown>)?.issueId === issueId);
       // Admission, before anything runs: one owner run for this issue, and the
@@ -3422,6 +3437,11 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
         expect(wakes.filter(isRepairWake).map(w => [w.status, w.runId])).toEqual([["coalesced", runs[0].id]]);
         expect(actions.filter(a => a.kind === "deliberate_wait_without_target")).toMatchObject([{ attemptCount: 1 }]);
       }
+      // The run that carries the comment is delivered exactly once and never cancelled at dispatch.
+      expect(gateway.getAgentPayloads().filter(payload => payload.idempotencyKey === runs[0].id)).toHaveLength(1);
+      const [delivered] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runs[0].id));
+      expect(delivered.status).not.toBe("cancelled");
+      expect(delivered.errorCode).not.toBe("legacy_disposition_repair_suppressed");
     } finally {
       gateway.releaseFirstWait();
       await heartbeat.drainActiveRunExecutions();

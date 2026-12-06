@@ -467,14 +467,41 @@ describe("legacy continuation persisted authority", () => {
       expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBeNull();
       expect((await f.actions())[0].attemptCount).toBe(1);
     });
-    it("rollout caveat: a repair queued before the fix for a now-credited source is refused at dispatch", async () => {
+    it("a repair scheduled before the source's own row was visible (split write, or queued before the fix) still dispatches", async () => {
       const f = await fixture();
       await settled(f);
       await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
-      // Old code: the repair is scheduled while the run's backlog write is not yet on record.
+      // The Backlog status committed, its activity row not yet: no credit, so the repair is scheduled.
       const repair = await expectRepair(f);
       await write(f, { status: "backlog" });
-      expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBe("recorded_disposition");
+      // The dispatch re-check keeps its prior rule: a run that may carry a fresh comment is never cancelled for the credit.
+      expect(await f.createRecovery().legacyRepairDispatchBlock(repair.id)).toBeNull();
+      // A new decision for the same source now credits it.
+      expect(await f.createRecovery().reconcileLegacyContinuation(f.runId)).toBe("skipped");
+    });
+    it("an earlier platform lift of a different status does not void a later, distinct disposition", async () => {
+      const f = await fixture();
+      const startedAt = await settled(f);
+      await write(f, { status: "blocked", _previous: { status: "in_progress" } }, { at: new Date(startedAt.getTime() + minute) });
+      await write(f, { status: "in_progress", previousStatus: "blocked", violation: "blocked_with_live_run", source: "issue.assigned_work_invariant" },
+        { runId: null, actorType: "system", actorId: "system", at: new Date(startedAt.getTime() + 2 * minute) });
+      await write(f, { status: "backlog", _previous: { status: "in_progress" } }, { at: new Date(startedAt.getTime() + 3 * minute) });
+      await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, f.issueId));
+      await reopen(f);
+      await expectNoRepair(f);
+    });
+    it.each([
+      ["a platform status write logged after it", { status: "in_review", conversationState: "waiting" }, 1],
+      ["a platform write that moved the issue away from the same status", { status: "todo", reopenedFrom: "backlog", source: "deferred_comment_wake" }, -1],
+      ["a platform write logged one millisecond after it", { status: "in_review" }, 0.001 / 60],
+    ] as const)("control: %s voids the credit", async (_label, details, offsetMinutes) => {
+      const f = await fixture();
+      const startedAt = await settled(f);
+      const own = startedAt.getTime() + 3 * minute;
+      await write(f, { status: "backlog" }, { at: new Date(own) });
+      await write(f, { ...details }, { runId: null, actorType: "system", actorId: "heartbeat", at: new Date(own + offsetMinutes * minute) });
+      await reopen(f);
+      await expectRepair(f);
     });
   });
 });
