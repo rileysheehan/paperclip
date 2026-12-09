@@ -1418,11 +1418,13 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
   async function releaseReviewParticipantRun(input: {
     retryReason?: string;
     interactionStatus: "pending" | "accepted" | null;
+    reviewerIsAssignee?: boolean;
   }) {
     const companyId = await seedCompany();
     const executorId = await seedAgent({ companyId, name: "Executor" });
     const reviewerId = await seedAgent({ companyId, name: "Reviewer" });
-    const issueId = await seedIssue({ companyId, assigneeAgentId: executorId, status: "in_review" });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: input.reviewerIsAssignee ? reviewerId : executorId,
+      status: "in_review" });
     await db.update(issues).set({ executionState: { status: "pending", currentStageType: "review",
       currentParticipant: { type: "agent", agentId: reviewerId } } }).where(eq(issues.id, issueId));
     const runId = await seedRun({ companyId, agentId: reviewerId, status: "succeeded", contextSnapshot: {
@@ -1446,11 +1448,18 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
   it.each([undefined, "execution_review_participant_recovery"])(
     "leaves a review waiting on a pending wake_assignee interaction (retryReason %s)", async (retryReason) => {
     const { result, reviewerRuns, issue, escalateStrandedAssignedIssue } =
-      await releaseReviewParticipantRun({ retryReason, interactionStatus: "pending" });
+      await releaseReviewParticipantRun({ retryReason, interactionStatus: "pending", reviewerIsAssignee: true });
     expect(result.outcome.kind).toBe("released");
     expect(reviewerRuns).toHaveLength(1);
     expect(issue.status).toBe("in_review");
     expect(escalateStrandedAssignedIssue).not.toHaveBeenCalled();
+  });
+
+  // MER-255 r2: the card's answer wakes the assignee, so it does not hold a reviewer that is someone else.
+  it("still recovers a non-assignee review participant behind a pending wake_assignee card (MER-255 r2)", async () => {
+    const { result, reviewerRuns } = await releaseReviewParticipantRun({ interactionStatus: "pending" });
+    expect(result.outcome.kind).toBe("queued_review_participant_recovery");
+    expect(reviewerRuns).toHaveLength(2);
   });
 
   it.each(["accepted", null] as const)("still recovers the review participant without a pending interaction (%s)", async (interactionStatus) => {
