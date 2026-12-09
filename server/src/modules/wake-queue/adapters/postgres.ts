@@ -41,6 +41,7 @@ import {
   issueDocuments,
   issueRecoveryActions,
   issueRelations,
+  issueThreadInteractions,
   issues,
   nativeRunFinalizations,
 } from "@paperclipai/db";
