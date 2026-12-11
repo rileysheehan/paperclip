@@ -9,7 +9,8 @@ import {
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION, ASSIGNED_WORK_REPAIRS_PER_MINUTE } from "../services/recovery/assigned-work-sweep.js";
-import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
+import { BLOCK_ATTRIBUTION_SETTLE_MS, CONTINUATION_CAP, SETTLING_GRACE_MS } from "../services/recovery/assigned-work-invariant.js";
+import { BLOCK_ATTRIBUTION_WINDOW_MS } from "../services/interruption-block-release.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -995,5 +996,96 @@ describePostgres("assigned-work invariant sweep", () => {
     expect(suspects.ms).toBeLessThan(1_000);
     expect(one.ms).toBeLessThan(1_000);
   }, 240_000);
-});
+  /**
+   * MER-2868. The issue PATCH commits `blocked` first and writes its own
+   * activity entry after the commit; the commit's notification runs this check
+   * in between, so who blocked the task is not on record yet. Offsets are from
+   * the live records: ms from the block's commit (`blockedTransitionAt`) to the
+   * invariant's `blocked_with_live_run` revert and to the PATCH's own
+   * `issue.updated` entry. Each block carried only the agent's own unblock
+   * descriptor; a re-block names how long after the earlier, reverted block it
+   * came (outside the attribution window, so that entry cannot vouch for it).
+   */
+  const SELF_BLOCK_RECORDS = [
+    { record: "MER-2588 2026-12-11 00:12:38.931", checkAt: 179, ownEntryAt: 245, reBlockAfterMs: null },
+    { record: "MER-2588 2026-12-11 00:13:04.828", checkAt: 54, ownEntryAt: 106, reBlockAfterMs: 25_897 },
+    { record: "MER-2588 2026-12-11 00:15:34.110", checkAt: 106, ownEntryAt: 135, reBlockAfterMs: 149_282 },
+    { record: "MER-1920 2026-12-03 04:57:53.109", checkAt: 127, ownEntryAt: 249, reBlockAfterMs: null },
+    { record: "MER-1920 2026-12-05 22:46:43.953", checkAt: 106, ownEntryAt: 196, reBlockAfterMs: null },
+    { record: "MER-1920 2026-12-05 22:47:00.294", checkAt: 87, ownEntryAt: 182, reBlockAfterMs: 16_341 },
+  ];
 
+  it("waits for a block's activity entry exactly as long as the sweep's attribution window", () => {
+    expect(BLOCK_ATTRIBUTION_SETTLE_MS).toBe(BLOCK_ATTRIBUTION_WINDOW_MS);
+  });
+
+  it.each(SELF_BLOCK_RECORDS)("an agent's own block from inside its run holds while its activity entry is being written ($record)",
+    async ({ checkAt, ownEntryAt, reBlockAfterMs }) => {
+      const f = await seedCompany();
+      const blockedAt = new Date(Date.now() - 5 * 60_000);
+      const descriptor = { owner: { agentId: f.agentId }, action: "Resume once the other session's browser lock clears." };
+      const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, updatedAt: blockedAt, unblockDescriptor: descriptor });
+      const live = await f.run(issueId, { status: "running", errorCode: null, livenessState: null, finishedAt: null,
+        startedAt: new Date(blockedAt.getTime() - 40_000), createdAt: new Date(blockedAt.getTime() - 41_000) });
+      const blockEntry = (at: Date) => ({ companyId: f.companyId, actorType: "agent", actorId: f.agentId, agentId: f.agentId,
+        runId: live.id, action: "issue.updated", entityType: "issue", entityId: issueId, createdAt: at,
+        details: { status: "blocked", changes: { status: { from: "in_progress", to: "blocked" }, unblockDescriptor: { from: null, to: descriptor } } } });
+      if (reBlockAfterMs !== null) {
+        // The earlier block and the invariant's revert of it, as recorded.
+        const earlier = blockedAt.getTime() - reBlockAfterMs;
+        await db.insert(activityLog).values([
+          { companyId: f.companyId, actorType: "system", actorId: "system", agentId: f.agentId, action: "issue.updated", entityType: "issue",
+            entityId: issueId, createdAt: new Date(earlier + 100), details: { status: "in_progress", previousStatus: "blocked",
+              source: "issue.assigned_work_invariant", violation: "blocked_with_live_run" } },
+          blockEntry(new Date(earlier + 150)),
+        ] as never);
+      }
+      let clock = new Date(blockedAt.getTime() + checkAt);
+      const queue = wakeQueue();
+      const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup, liveRunExecutions: new Set([live.id]), now: () => clock });
+      const read = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
+      const deadlines: number[] = [];
+
+      // The check the commit's notification runs, before the PATCH's own entry exists.
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId, onDeferredDeadline: at => deadlines.push(at) }))
+        .toMatchObject({ outcome: "settling", verdict: { kind: "settling" } });
+      expect(deadlines).toEqual([blockedAt.getTime() + BLOCK_ATTRIBUTION_WINDOW_MS]);
+      expect(await read()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+
+      // The PATCH writes its entry; the deferred re-check finds the assignee's block.
+      await db.insert(activityLog).values(blockEntry(new Date(blockedAt.getTime() + ownEntryAt)) as never);
+      clock = new Date(deadlines[0]);
+      expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
+        .toMatchObject({ outcome: "ok", verdict: { kind: "ok", clause: "live_run", runId: live.id } });
+
+      // The run ends on its block: the block waits for its declared action, nothing restarts the task.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(clock.getTime() + 1_000) })
+        .where(eq(heartbeatRuns.id, live.id));
+      clock = new Date(clock.getTime() + SETTLING_GRACE_MS + 5_000);
+      const ended = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup, now: () => clock });
+      expect(await ended.checkIssue({ companyId: f.companyId, issueId }))
+        .toMatchObject({ outcome: "ok", verdict: { kind: "ok", clause: "waiting", reason: "assignee_declared_block" } });
+      expect(queue.calls).toHaveLength(0);
+      expect(await read()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+      const reverts = await db.select().from(activityLog).where(and(eq(activityLog.entityId, issueId),
+        sqlTag`${activityLog.details}->>'source' = 'issue.assigned_work_invariant'`, sqlTag`${activityLog.createdAt} >= ${blockedAt.toISOString()}::timestamptz`));
+      expect(reverts).toHaveLength(0);
+    }, 60_000);
+
+  it("a block behind a live run that nobody is on record for is still lifted once the attribution window has passed", async () => {
+    const f = await seedCompany();
+    const blockedAt = new Date(Date.now() - 5 * 60_000);
+    const issueId = await f.issue({ status: "blocked", blockedTransitionAt: blockedAt, updatedAt: blockedAt });
+    const live = await f.run(issueId, { status: "running", errorCode: null, livenessState: null, finishedAt: null,
+      startedAt: new Date(blockedAt.getTime() - 40_000), createdAt: new Date(blockedAt.getTime() - 41_000) });
+    let clock = new Date(blockedAt.getTime() + 100);
+    const queue = wakeQueue();
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: queue.enqueueWakeup, liveRunExecutions: new Set([live.id]), now: () => clock });
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "settling" });
+    clock = new Date(blockedAt.getTime() + BLOCK_ATTRIBUTION_WINDOW_MS);
+    expect(await sweep.checkIssue({ companyId: f.companyId, issueId }))
+      .toMatchObject({ outcome: "repaired", verdict: { reason: "blocked_with_live_run", runId: live.id } });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("in_progress");
+    expect(queue.calls).toHaveLength(0);
+  }, 60_000);
+});

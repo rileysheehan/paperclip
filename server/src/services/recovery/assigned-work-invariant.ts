@@ -118,6 +118,10 @@ export const SAVED_WORK_RECOVERY_START_BOUND_MS = 10 * 60_000;
 const SAVED_WORK_RECOVERY_ACTIVE_MS = 45_000;
 /** Blocked tasks older than this are reported, never continued automatically. */
 export const STALE_BLOCK_MS = 7 * 24 * 60 * 60_000;
+/** How long a block nobody is on record for yet waits for its activity entry:
+ * the attribution window the sweep reads it in (`BLOCK_ATTRIBUTION_WINDOW_MS`
+ * in interruption-block-release.ts, not imported so this module stays pure). */
+export const BLOCK_ATTRIBUTION_SETTLE_MS = 10_000;
 /** Automatic continuations per task, shared with the server-restart lane. */
 export const CONTINUATION_CAP = SERVER_RESTART_RETRY_MAX_ATTEMPTS;
 export const CONTINUATION_CAP_WINDOW_MS = SERVER_RESTART_RETRY_WINDOW_MS;
@@ -239,6 +243,8 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
     && run.owner !== "gone" && run.owner !== "stalled" && !(stalledQueued && run.queuedStall));
   if (live) {
     if (issue.status === "blocked" && !waitingReason(facts, now)) {
+      const attributing = blockAttributionPending(facts, now);
+      if (attributing) return { kind: "settling", recheckAt: attributing };
       return { kind: "violation", reason: "blocked_with_live_run", runId: live.id, stale: false };
     }
     return { kind: "ok", clause: "live_run", runId: live.id };
@@ -271,6 +277,8 @@ export function evaluateAssignedWork(facts: AssignedWorkFacts, now: Date = new D
   if (stalledQueued) return { kind: "violation", reason: "queued_run_stalled", runId: stalledQueued.id, stale: false };
 
   if (issue.status === "blocked") {
+    const attributing = blockAttributionPending(facts, now);
+    if (attributing) return { kind: "settling", recheckAt: attributing };
     const blockedAt = issue.blockedTransitionAt ?? issue.updatedAt;
     const stale = now.getTime() - blockedAt.getTime() > STALE_BLOCK_MS;
     // An active recovery hold that is not a person's move (checked above)
@@ -321,6 +329,19 @@ function settlingUntil(facts: AssignedWorkFacts, now: Date): Date | null {
   if (facts.lastBlockerResolvedAt) candidates.push(facts.lastBlockerResolvedAt.getTime() + SETTLING_GRACE_MS);
   if (!candidates.length) return null;
   const until = Math.max(...candidates);
+  return until > now.getTime() ? new Date(until) : null;
+}
+
+/** A block nobody is on record for yet, inside the attribution window. The
+ * issue PATCH commits the status first and writes its activity entry after the
+ * commit, and the commit's notification can run this check in between. Who
+ * blocked it is then unknown only because the entry is not written yet, so look
+ * again once the window has passed instead of lifting an assignee's own block
+ * (MER-2868: `blocked_with_live_run` reverted self-owned blocks ~100 ms before
+ * their own activity row). */
+function blockAttributionPending(facts: AssignedWorkFacts, now: Date): Date | null {
+  if (facts.issue.status !== "blocked" || facts.blockedBy !== "unknown") return null;
+  const until = (facts.issue.blockedTransitionAt ?? facts.issue.updatedAt).getTime() + BLOCK_ATTRIBUTION_SETTLE_MS;
   return until > now.getTime() ? new Date(until) : null;
 }
 
