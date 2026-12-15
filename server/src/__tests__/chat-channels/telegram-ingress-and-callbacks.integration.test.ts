@@ -4974,7 +4974,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
   // Vasco MER-2525: Telegram message ids are ordered only within one chat. A basic group that migrates to a supergroup
   // keeps this conversation, so a turn from the old group must still be stopped by a /stop from the new one, whatever
   // the two numbers are (old 91, new 2), while same-chat ordering still protects a newer turn after migration.
-  it.each(["earlier_message", "delayed_stop", "after_migration", "after_migration_late_membership", "after_migration_delayed"] as const)("Telegram /stop and a still-queued turn: %s", async (scenario) => {
+  it.each(["earlier_message", "delayed_stop", "after_migration", "after_migration_late_membership", "after_migration_delayed", "deferred_receipt", "deferred_receipt_delayed_stop"] as const)("Telegram /stop and a still-queued turn: %s", async (scenario) => {
     const fixture = await seedCompany();
     const heartbeat = heartbeatService(db);
     // The factory wraps this real cancellation in a vi.fn spy, so the test also asserts which runs it was asked to stop.
@@ -5063,16 +5063,32 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
         .where(and(eq(heartbeatRuns.companyId, fixture.companyId), inArray(heartbeatRuns.status, ["queued", "running"])));
       await db.update(issues).set({ executionRunId: null, status: "in_progress", updatedAt: new Date() }).where(eq(issues.id, conversation.issueId));
       const chatRunId = randomUUID(), boardRunId = randomUUID();
+      // deferred_receipt*: MER-3246 (Vasco): the turn was durably accepted but has no run yet; its receipt waits as
+      // deferred_issue_execution. The receipt shares its id with the inbound action carrying the turn's comment.
+      const deferred = scenario.startsWith("deferred_receipt");
+      const [turnAction] = await db.select().from(chatActions).where(and(
+        eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "inbound_wakeup"),
+        sql`${chatActions.payload}->>'commentId' = ${turnLink!.commentId}`));
+      if (deferred) {
+        if (!turnAction) throw new Error("Expected the turn's inbound wakeup action");
+        const updated = await db.update(agentWakeupRequests)
+          .set({ status: "deferred_issue_execution", runId: null, finishedAt: null, updatedAt: new Date() })
+          .where(eq(agentWakeupRequests.id, turnAction.id)).returning({ id: agentWakeupRequests.id });
+        expect(updated).toHaveLength(1);
+      }
+      const receiptStatus = async () => (await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, turnAction!.id)))[0]?.status;
       await db.insert(heartbeatRuns).values([
-        { id: chatRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt: new Date(Date.now() - 60_000),
-          contextSnapshot: { issueId: conversation.issueId, source: "chat:telegram", chatConversationId: conversation.id, wakeCommentId: turnLink!.commentId } },
+        ...(deferred ? [] : [{ id: chatRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt: new Date(Date.now() - 60_000),
+          contextSnapshot: { issueId: conversation.issueId, source: "chat:telegram", chatConversationId: conversation.id, wakeCommentId: turnLink!.commentId } }]),
         // A newer board-origin run on the same task must never be the one stopped.
         { id: boardRunId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "queued", createdAt: new Date(Date.now() - 1_000),
           contextSnapshot: { issueId: conversation.issueId, source: "issue.update", wakeReason: "issue_assigned" } },
       ]);
       // earlier_message: the /stop (92) follows the turn's message (91) in Telegram's own order.
       // delayed_stop: the /stop (90) was sent before message 91 but is only processed now; it must not stop that turn.
-      const stopId = { earlier_message: 92, delayed_stop: 90, after_migration: 2, after_migration_late_membership: 2, after_migration_delayed: 3 }[scenario];
+      const stopId = { earlier_message: 92, delayed_stop: 90, after_migration: 2, after_migration_late_membership: 2, after_migration_delayed: 3,
+        deferred_receipt: 92, deferred_receipt_delayed_stop: 90 }[scenario];
       await send(stopId, "/stop");
       const runOf = async (id: string) => {
         const [run] = await readHeartbeatRunsById(id);
@@ -5085,7 +5101,23 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
         expect(run.status).not.toBe("cancelled");
         expect(run.errorCode ?? null).not.toBe("chat_session_stopped");
       };
-      if (scenario === "earlier_message" || scenario === "after_migration" || scenario === "after_migration_late_membership") {
+      if (scenario === "deferred_receipt") {
+        // The accepted turn is stopped before its run exists: the receipt is cancelled, no run is touched.
+        await vi.waitFor(async () => expect(await receiptStatus()).toBe("cancelled"));
+        await notStopped(boardRunId);
+        expect(cancelRun).not.toHaveBeenCalled();
+        await service.processPendingPublications();
+        const texts = (await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n");
+        expect(texts).not.toContain("Nothing is running");
+        expect(texts).toMatch(/stopped/i);
+      } else if (scenario === "deferred_receipt_delayed_stop") {
+        // A delayed /stop sent before the turn never cancels the turn's receipt.
+        await vi.waitFor(async () => expect((await readChatPublicationsByEndpointId(endpoint.id)).map((row) => JSON.stringify(row.payload)).join("\n"))
+          .toContain("Nothing is running"));
+        expect(await receiptStatus()).toBe("deferred_issue_execution");
+        await notStopped(boardRunId);
+        expect(cancelRun).not.toHaveBeenCalled();
+      } else if (scenario === "earlier_message" || scenario === "after_migration" || scenario === "after_migration_late_membership") {
         await vi.waitFor(async () => expect((await runOf(chatRunId)).status).toBe("cancelled"));
         expect((await runOf(chatRunId)).errorCode).toBe("chat_session_stopped");
         await notStopped(boardRunId);

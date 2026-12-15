@@ -2284,6 +2284,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         // task right now. The cancelled run's own "stopped at your request"
         // milestone settles its placeholder, so no second reply is staged.
         let stopRunId: string | null = null;
+        // Telegram: the comments of this person's earlier messages in this conversation (Telegram order), whose
+        // accepted-but-not-running turns /stop also cancels (MER-3246). Empty: nothing is selected by delivery time.
+        let stopSourceCommentIds: string[] = [];
         if (
           controlCommand === "stop" &&
           endpoint.provider === "telegram" &&
@@ -2335,6 +2338,42 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           })();
           const stopChat = telegramChatOf(stopEvent?.conversation?.externalConversationId);
           const sourceChat = sql`regexp_replace(${chatDeliveries.normalizedEvent} #>> '{conversation,externalConversationId}', '^telegram:', '')`;
+          const earlierThanStop = sql`case
+            when jsonb_typeof(${chatDeliveries.normalizedEvent} #> '{message,providerMessageSequence}') is distinct from 'number'
+              or ${sourceChat} is null or ${sourceChat} = ''
+              then false
+            when ${sourceChat} = ${stopChat}
+              then (${chatDeliveries.normalizedEvent} #>> '{message,providerMessageSequence}')::numeric < ${stopSequence}
+            else exists (
+              select 1 from ${chatEndpointResources}
+              where ${chatEndpointResources.companyId} = ${endpoint.companyId}
+                and ${chatEndpointResources.endpointId} = ${endpoint.id}
+                and ${chatEndpointResources.type} = 'chat'
+                and ${chatEndpointResources.providerResourceId} = ${sourceChat}
+                and ${chatEndpointResources.metadata} ->> 'migratedTo' = ${stopChat}
+            ) end`;
+          if (stopSequence !== null && stopChat !== null && principalResolution.userId) {
+            stopSourceCommentIds = await db
+              .select({ commentId: chatMessageLinks.commentId })
+              .from(chatMessageLinks)
+              .innerJoin(issueComments, and(
+                eq(issueComments.id, chatMessageLinks.commentId),
+                eq(issueComments.companyId, endpoint.companyId),
+                eq(issueComments.issueId, existingIssue.id),
+                eq(issueComments.authorUserId, principalResolution.userId),
+                isNull(issueComments.authorAgentId),
+              ))
+              .innerJoin(chatDeliveries, eq(chatDeliveries.id, chatMessageLinks.deliveryId))
+              .where(and(
+                eq(chatMessageLinks.companyId, endpoint.companyId),
+                eq(chatMessageLinks.endpointId, endpoint.id),
+                eq(chatMessageLinks.conversationId, existingConversation.id),
+                eq(chatMessageLinks.direction, "inbound"),
+                ne(chatDeliveries.id, activeDelivery.id),
+                earlierThanStop,
+              ))
+              .then((rows) => rows.flatMap((row) => (row.commentId ? [row.commentId] : [])));
+          }
           if (!stopRunId && stopSequence !== null && stopChat !== null && existingConversation && principalResolution.userId) {
             const [pending] = await db
               .select({ id: heartbeatRuns.id })
@@ -2360,20 +2399,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
                 sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${existingIssue.id}`,
                 ne(chatDeliveries.id, activeDelivery.id),
-                sql`case
-                  when jsonb_typeof(${chatDeliveries.normalizedEvent} #> '{message,providerMessageSequence}') is distinct from 'number'
-                    or ${sourceChat} is null or ${sourceChat} = ''
-                    then false
-                  when ${sourceChat} = ${stopChat}
-                    then (${chatDeliveries.normalizedEvent} #>> '{message,providerMessageSequence}')::numeric < ${stopSequence}
-                  else exists (
-                    select 1 from ${chatEndpointResources}
-                    where ${chatEndpointResources.companyId} = ${endpoint.companyId}
-                      and ${chatEndpointResources.endpointId} = ${endpoint.id}
-                      and ${chatEndpointResources.type} = 'chat'
-                      and ${chatEndpointResources.providerResourceId} = ${sourceChat}
-                      and ${chatEndpointResources.metadata} ->> 'migratedTo' = ${stopChat}
-                  ) end`,
+                earlierThanStop,
               ))
               .orderBy(desc(heartbeatRuns.createdAt))
               .limit(1);
@@ -2391,8 +2417,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             issueId: existingIssue.id,
             principalId: principalResolution.principal.id,
             beforeTimestamp: activeDelivery.createdAt,
-            // Telegram selects one run by message order above, not delivery time.
-            authorizeOnly: endpoint.provider === "telegram",
+            // Telegram selects by message order above, not delivery time: its one run is stopped below, and only the
+            // receipts of this person's earlier messages are cancelled here.
+            onlySourceCommentIds: endpoint.provider === "telegram" ? stopSourceCommentIds : undefined,
             reason: endpoint.provider === "imessage-photon" ? "Stopped from iMessage" : "Stopped from chat",
             lockCurrentPrincipalAuthorization,
             heartbeat: options.heartbeat,
