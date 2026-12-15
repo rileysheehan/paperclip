@@ -51,6 +51,7 @@ export async function stopActiveConversationWork(
     principalId: string;
     beforeTimestamp?: Date;
     reason?: string;
+    authorizeOnly?: boolean;
     lockCurrentPrincipalAuthorization: (
       tx: DbOrTransaction,
       endpoint: EndpointRow,
@@ -108,6 +109,10 @@ export async function stopActiveConversationWork(
       ))
     ) {
       return { authorized: false as const };
+    }
+
+    if (input.authorizeOnly) {
+      return { authorized: true as const, activeRuns: [], cancelledWakeups: 0, cancelledInboundActions: 0 };
     }
 
     const laterDeliveries = await tx

@@ -1619,16 +1619,18 @@ function createProviderAdapter(
 
 /**
  * Cheap, synchronous pre-filter for updates that might belong to another
- * integration on the same bot. Chat SDK encodes every Paperclip action as
- * `chat:` callback data; anything else is foreign. A reply to one of the bot's
+ * integration on the same bot. Paperclip callbacks use either Chat SDK's
+ * `chat:` encoding or the native `pcq:` question/confirmation tokens. A reply to one of the bot's
  * own messages is a candidate only: the service decides from its durable
  * outbound links whether Paperclip published the replied-to message.
  */
 export function isPossiblyForeignTelegramUpdate(update: unknown, botUserId: string): boolean {
   if (!isRecord(update)) return false;
   const callback = update.callback_query;
-  if (isRecord(callback))
-    return typeof callback.data === "string" && !callback.data.startsWith("chat:");
+  if (isRecord(callback)) {
+    const data = callback.data;
+    return typeof data === "string" && !data.startsWith("chat:") && !data.startsWith("pcq:");
+  }
   const message = isRecord(update.message) ? update.message : null;
   const reply = message && isRecord(message.reply_to_message) ? message.reply_to_message : null;
   return Boolean(reply && isRecord(reply.from) && String(reply.from.id) === botUserId);

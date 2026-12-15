@@ -276,11 +276,11 @@ describeEmbeddedPostgres("recycled process ownership", () => {
     });
   });
 
-  describe("settled-hold evidence (board reconciliation context and resolve)", () => {
-    const contextUrl = (f: { issueId: string }, actionId: string) =>
-      `/api/issues/${f.issueId}/recovery-actions/${actionId}/reconciliation-context`;
+  describe("settled-hold evidence resolution", () => {
+    const resolveUrl = (f: { issueId: string }) =>
+      `/api/issues/${f.issueId}/recovery-actions/resolve`;
 
-    it("offers the evidence context and accepts mixed evidence when the held run's own PID and group were recycled", async () => {
+    it("accepts mixed evidence when the held run's own PID and group were recycled", async () => {
       const f = await seed();
       const other = spawnGroupLeader();
       const hold = await seedSettledHold(f, { processPid: other.pid!, processGroupId: other.pid!,
@@ -288,9 +288,7 @@ describeEmbeddedPostgres("recycled process ownership", () => {
       expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toMatchObject({
         cause: "legacy_execution_requires_reconciliation", recoveryActionId: hold.actionId });
       const app = boardApp();
-      const ctx = await request(app).get(contextUrl(f, hold.actionId)).expect(200);
-      expect(ctx.body).toMatchObject({ actionId: hold.actionId, runId: hold.runId, ownerAgentId: f.ownerId });
-      const res = await request(app).post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({
+      const res = await request(app).post(resolveUrl(f)).send({
         actionId: hold.actionId, outcome: "restored", sourceIssueStatus: "todo",
         executionReconciliation: evidence(hold.runId) }).expect(200);
       expect(res.body.issue).toMatchObject({ status: "todo", assigneeAgentId: f.ownerId });
@@ -299,12 +297,15 @@ describeEmbeddedPostgres("recycled process ownership", () => {
       expect(probe(other.pid!)).toBe(true);
     });
 
-    it("offers the evidence context for a stopped held run (MER-1367 shape)", async () => {
+    it("accepts evidence for a stopped held run (MER-1367 shape)", async () => {
       const f = await seed();
       const gone = await deadPid();
       const hold = await seedSettledHold(f, { processPid: gone, processGroupId: gone,
         processStartedAt: new Date("2026-10-23T14:57:08Z") });
-      await request(boardApp()).get(contextUrl(f, hold.actionId)).expect(200);
+      const res = await request(boardApp()).post(resolveUrl(f)).send({
+        actionId: hold.actionId, outcome: "restored", sourceIssueStatus: "todo",
+        executionReconciliation: evidence(hold.runId) }).expect(200);
+      expect(res.body.issue).toMatchObject({ status: "todo", assigneeAgentId: f.ownerId });
     });
 
     it.each(["genuine", "fallback", "unreadable", "orphaned"])("refuses evidence while the held run may still own a process: %s", async mode => {
@@ -324,8 +325,7 @@ describeEmbeddedPostgres("recycled process ownership", () => {
       fault.unreadable = mode === "unreadable";
       const app = boardApp();
       const before = await db.select().from(issueRecoveryActions);
-      await request(app).get(contextUrl(f, hold.actionId)).expect(409);
-      const res = await request(app).post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({
+      const res = await request(app).post(resolveUrl(f)).send({
         actionId: hold.actionId, outcome: "restored", sourceIssueStatus: "todo",
         executionReconciliation: evidence(hold.runId) });
       expect(res.status).toBeGreaterThanOrEqual(400);
@@ -333,13 +333,16 @@ describeEmbeddedPostgres("recycled process ownership", () => {
       expect((await db.select().from(issues).where(eq(issues.id, f.issueId)))[0]!.status).toBe("blocked");
     });
 
-    it("refuses the evidence context while another run's genuine process masks the hold", async () => {
+    it("refuses evidence while another run's genuine process masks the hold", async () => {
       const f = await seed();
       const hold = await seedSettledHold(f, { processPid: await deadPid() });
       const own = spawnGroupLeader();
       await seedRun(f, f.auditorId, { processPid: own.pid!, processGroupId: own.pid!,
         processStartedAt: await startedAt(own.pid!) }, "issue_reassigned");
-      await request(boardApp()).get(contextUrl(f, hold.actionId)).expect(409);
+      await request(boardApp()).post(resolveUrl(f)).send({
+        actionId: hold.actionId, outcome: "restored", sourceIssueStatus: "todo",
+        executionReconciliation: evidence(hold.runId) }).expect(409);
+      expect(probe(own.pid!)).toBe(true);
     });
   });
 });

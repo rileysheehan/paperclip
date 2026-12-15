@@ -2286,6 +2286,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         let stopRunId: string | null = null;
         if (
           controlCommand === "stop" &&
+          endpoint.provider === "telegram" &&
           existingConversation &&
           existingIssue &&
           principalResolution.userId &&
@@ -2390,6 +2391,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             issueId: existingIssue.id,
             principalId: principalResolution.principal.id,
             beforeTimestamp: activeDelivery.createdAt,
+            // Telegram selects one run by message order above, not delivery time.
+            authorizeOnly: endpoint.provider === "telegram",
             reason: endpoint.provider === "imessage-photon" ? "Stopped from iMessage" : "Stopped from chat",
             lockCurrentPrincipalAuthorization,
             heartbeat: options.heartbeat,
@@ -2414,21 +2417,17 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             ? !principalResolution.userId
               ? "Only a linked Paperclip account can stop work."
               : existingIssue
-                ? agentChatUserId ? "Nothing is running right now." : "Nothing is running in this conversation right now."
-                : "No task is active. Send a message to start one."
-            : controlCommand === "status"
-            ? existingIssue
-              ? `${taskLabel} — ${existingIssue.status}`
-              : taskLabel
-            : controlCommand === "stop"
-              ? existingIssue
                 ? stopOutcome &&
                   (stopOutcome.stoppedRuns > 0 ||
                     stopOutcome.cancelledWakeups > 0 ||
                     stopOutcome.cancelledInboundActions > 0)
                   ? `Stopped active work on ${existingIssue.identifier}.`
-                  : `No active run to stop on ${existingIssue.identifier}.`
-                : "No task is active in this conversation."
+                  : agentChatUserId ? "Nothing is running right now." : "Nothing is running in this conversation right now."
+                : "No task is active. Send a message to start one."
+            : controlCommand === "status"
+            ? existingIssue
+              ? `${taskLabel} — ${existingIssue.status}`
+              : taskLabel
             : controlCommand === "new"
               ? isTelegramForumTopic
                 ? telegramForumControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))

@@ -24,6 +24,7 @@ describe("isPossiblyForeignTelegramUpdate", () => {
   it("flags non-Paperclip callback data and replies to the bot's own messages only", () => {
     expect(isPossiblyForeignTelegramUpdate(tap("mcb:a:abc123"), BOT)).toBe(true);
     expect(isPossiblyForeignTelegramUpdate(tap('chat:{"a":"pcq:xyz"}'), BOT)).toBe(false);
+    expect(isPossiblyForeignTelegramUpdate(tap("pcq:unavailable"), BOT)).toBe(false);
     expect(isPossiblyForeignTelegramUpdate(reply(284), BOT)).toBe(true);
     expect(isPossiblyForeignTelegramUpdate({ update_id: 3, message: { message_id: 1, chat: { id: 1 }, text: "hi" } }, BOT)).toBe(false);
     expect(isPossiblyForeignTelegramUpdate({ update_id: 4, message: { message_id: 1, chat: { id: 1 }, text: "hi",
