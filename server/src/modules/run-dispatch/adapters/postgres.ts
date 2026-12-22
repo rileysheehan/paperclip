@@ -34,6 +34,7 @@ import {
   issues,
   nativeRunFinalizations,
   projects,
+  issueThreadInteractions,
 } from "@paperclipai/db";
 import { ISSUE_DISPOSITION_REPAIR_RETRY_REASON, isUuidLike } from "@paperclipai/shared";
 import { textAsUuid } from "../../../database-id-filter.js";
@@ -72,6 +73,7 @@ import { issueService } from "../../../services/issues.js";
 import { verifyBlockerStallWake } from "../../../services/recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../../../services/issue-monitors.js";
 import { readPredecessorRetirementFallback } from "../../../services/native-runtime/predecessor-retirement.js";
+import { issueThreadInteractionAttentionAgentAllowed } from "../../../services/issue-thread-interaction-resolution.js";
 import {
   issueTreeControlService,
   isVerifiedIssueTreeControlInteractionWake,
@@ -217,6 +219,90 @@ function buildReviewParticipantFacts(input: {
     currentStageType: isPending ? (input.executionState?.currentStageType ?? null) : null,
     currentParticipant: currentParticipant as Record<string, unknown> | null,
   };
+}
+
+/** The wake reason and source the typed-interaction creation route writes. */
+export const ADDRESSEE_INTERACTION_WAKE_REASON = "interaction_pending";
+export const ADDRESSEE_INTERACTION_WAKE_SOURCE = "issue.interaction.created";
+
+/**
+ * Re-derives, from stored state only, whether a queued run is the named
+ * addressee's wake for an interaction that still needs that addressee. The
+ * creation route wakes `addresseeAgentId` with `interaction_pending`; the
+ * worker usually keeps the issue, so without this the assignee check refused
+ * the only agent allowed to answer (MER-290 / upstream #11932, #13518).
+ *
+ * Every condition is read here, never trusted from the run context:
+ * - the context is the route's own shape (reason + source + interaction id);
+ * - the interaction row is in the run's company and the run's issue;
+ * - it is still `pending` (accepted, answered, rejected, cancelled/withdrawn
+ *   and expired cards all refuse);
+ * - it names this run's agent as `addresseeAgentId`;
+ * - the agent is still inside the interaction's resolver audience, using the
+ *   same rule the route applied before it woke anyone.
+ *
+ * The staleness gate reads without a card lock: its verdict is only a
+ * pre-filter. The authoritative read is the queued-to-running claim, which
+ * passes `lockInteraction` so the card row is locked (NOWAIT) inside the claim
+ * transaction. Every lifecycle write (accept, reject, answer, withdraw,
+ * expire) updates that row, so a card cannot change between this read and the
+ * run becoming `running`; withdrawal does not take the issue lock first, so
+ * the issue lock alone is not enough (Vasco, MER-314).
+ */
+export async function verifyAddresseeInteractionWake(
+  dbOrTx: Db,
+  input: {
+    companyId: string;
+    issueId: string;
+    agentId: string;
+    contextSnapshot: Record<string, unknown>;
+    lockInteraction?: boolean;
+  },
+): Promise<boolean> {
+  const context = input.contextSnapshot;
+  if (readNonEmptyString(context.wakeReason) !== ADDRESSEE_INTERACTION_WAKE_REASON) return false;
+  if (readNonEmptyString(context.source) !== ADDRESSEE_INTERACTION_WAKE_SOURCE) return false;
+  const interactionId = readNonEmptyString(context.interactionId);
+  if (!interactionId) return false;
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  if (!uuid.test(interactionId)) return false;
+  const query = dbOrTx
+    .select({
+      id: issueThreadInteractions.id,
+      kind: issueThreadInteractions.kind,
+      status: issueThreadInteractions.status,
+      payload: issueThreadInteractions.payload,
+      createdByAgentId: issueThreadInteractions.createdByAgentId,
+      createdByUserId: issueThreadInteractions.createdByUserId,
+      sourceRunId: issueThreadInteractions.sourceRunId,
+      addresseeAgentId: issueThreadInteractions.addresseeAgentId,
+      addresseeUserId: issueThreadInteractions.addresseeUserId,
+      effectiveResolverPolicy: issueThreadInteractions.effectiveResolverPolicy,
+      resolverPolicyProvenance: issueThreadInteractions.resolverPolicyProvenance,
+    })
+    .from(issueThreadInteractions)
+    .where(
+      and(
+        eq(issueThreadInteractions.id, interactionId),
+        eq(issueThreadInteractions.companyId, input.companyId),
+        eq(issueThreadInteractions.issueId, input.issueId),
+      ),
+    )
+    .limit(1);
+  const interaction = await (input.lockInteraction
+    ? query.for("update", { noWait: true })
+    : query
+  ).then((rows) => rows[0] ?? null);
+  if (!interaction) return false;
+  if (interaction.status !== "pending") return false;
+  if (interaction.addresseeAgentId !== input.agentId) return false;
+  const payload = parseObject(interaction.payload);
+  return issueThreadInteractionAttentionAgentAllowed({
+    agentId: input.agentId,
+    interaction,
+    governedAction:
+      interaction.kind === "request_confirmation" && payload.toolAction !== undefined,
+  });
 }
 
 function queuedEffect(run: HeartbeatRun): PostCommitEffect {
@@ -786,6 +872,16 @@ export function createPostgresRunDispatchAdapter(
       context,
       ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
     );
+    // Only the issue row and the named interaction decide this, both read in
+    // the caller's transaction (issue row locked above when one is open).
+    const isVerifiedAddresseeInteractionWake = issue
+      ? await verifyAddresseeInteractionWake(dbOrTx, {
+          companyId: input.companyId,
+          issueId: issue.id,
+          agentId: input.agentId,
+          contextSnapshot: context,
+        })
+      : false;
     const resumeIntent = context.resumeIntent === true || context.followUpRequested === true;
     const wakeReason = readNonEmptyString(context.wakeReason);
     const retryReason =
@@ -892,6 +988,7 @@ export function createPostgresRunDispatchAdapter(
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
         || context.source === "connection_tools.refreshed",
       isInteractionWake,
+      isVerifiedAddresseeInteractionWake,
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       resumeIntent,
@@ -1661,7 +1758,8 @@ export function createPostgresRunDispatchAdapter(
             if (decision.stale || !facts) return { kind: "fallback" as const };
             const existingProfile = parseObject(lockedRun.runnerProfileJson);
             const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== lockedRun.agentId;
-            if (facts.isInteractionWake && existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
+            if ((facts.isInteractionWake || facts.isVerifiedAddresseeInteractionWake) &&
+                existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {
               return { kind: "fallback" as const };
             }
             return { kind: "not_stale" as const };
@@ -1683,7 +1781,7 @@ export function createPostgresRunDispatchAdapter(
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
       if (!decision.stale || !issueId) {
-        if (input.expectedStatus === "queued" && facts?.isInteractionWake) {
+        if (input.expectedStatus === "queued" && (facts?.isInteractionWake || facts?.isVerifiedAddresseeInteractionWake)) {
           const existingProfile = parseObject(run.runnerProfileJson);
           const nextNonAssigneeCommentWake = facts.issueAssigneeAgentId !== run.agentId;
           if (existingProfile.aiConnectionNonAssigneeCommentWake !== nextNonAssigneeCommentWake) {

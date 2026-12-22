@@ -485,6 +485,67 @@ describe("decideQueuedRunStaleness", () => {
     expect(decideQueuedRunStaleness(facts, NOW)).toEqual({ stale: false });
   });
 
+  describe("verified named-addressee interaction wake (MER-309)", () => {
+    const addresseeFacts = (): QueuedRunFacts => ({
+      ...baseStalenessFacts(),
+      runAgentId: "reviewer",
+      issueAssigneeAgentId: "worker",
+      issueExecutionRunId: null,
+      issueStatus: "in_review",
+      wakeReason: "interaction_pending",
+      isVerifiedAddresseeInteractionWake: true,
+      reviewParticipant: { ...NO_PARTICIPANT, isInReview: true },
+    });
+
+    it("admits the verified addressee while the worker keeps the issue", () => {
+      expect(decideQueuedRunStaleness(addresseeFacts(), NOW)).toEqual({ stale: false });
+      expect(decideQueuedRunStaleness({ ...addresseeFacts(), issueStatus: "in_progress" }, NOW))
+        .toEqual({ stale: false });
+    });
+
+    it("still refuses the same non-owner when the adapter did not verify the card", () => {
+      expect(decideQueuedRunStaleness({ ...addresseeFacts(), isVerifiedAddresseeInteractionWake: false }, NOW))
+        .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+      const { isVerifiedAddresseeInteractionWake: _omitted, ...withoutFact } = addresseeFacts();
+      expect(decideQueuedRunStaleness(withoutFact as QueuedRunFacts, NOW))
+        .toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+    });
+
+    it("does not revive an obsolete resolved-interaction owner continuation", () => {
+      expect(decideQueuedRunStaleness({
+        ...addresseeFacts(),
+        isResolvedInteractionContinuation: true,
+        wakeReason: "issue_commented",
+      }, NOW)).toMatchObject({ stale: true, errorCode: "issue_assignee_changed" });
+    });
+
+    it.each(["done", "cancelled"])("does not bypass a terminal %s issue", (issueStatus) => {
+      expect(decideQueuedRunStaleness({ ...addresseeFacts(), issueStatus }, NOW))
+        .toMatchObject({ stale: true, errorCode: "issue_terminal_status" });
+    });
+
+    it("lets a verified addressee run during another agent's review stage, but not an unverified non-owner", () => {
+      const stage: ReviewParticipantFacts = {
+        isInReview: true,
+        hasParticipant: true,
+        participantIsAgent: true,
+        participantAgentId: "stage-reviewer",
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: "stage-reviewer" },
+      };
+      expect(decideQueuedRunStaleness({ ...addresseeFacts(), issueAssigneeAgentId: "stage-reviewer", reviewParticipant: stage }, NOW))
+        .toEqual({ stale: false });
+      // Another non-owner that passes ownership some other way still meets the stage gate.
+      expect(decideQueuedRunStaleness({
+        ...addresseeFacts(),
+        issueAssigneeAgentId: "stage-reviewer",
+        reviewParticipant: stage,
+        isVerifiedAddresseeInteractionWake: false,
+        isNonAssigneeWorkspaceBusyRetry: true,
+      }, NOW)).toMatchObject({ stale: true, errorCode: "issue_review_participant_changed" });
+    });
+  });
+
   it("allows resume intent to bypass a terminal status", () => {
     const facts: QueuedRunFacts = {
       ...baseStalenessFacts(),

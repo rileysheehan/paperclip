@@ -148,7 +148,7 @@ import {
 import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
-import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
+import { allocateHeartbeatRunEventSeq, appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromWakePayload,
@@ -206,7 +206,7 @@ import { readTaskDirectoryRetention } from "../isolated-task-directory-retention
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
-import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+import { ADDRESSEE_INTERACTION_WAKE_REASON, ADDRESSEE_INTERACTION_WAKE_SOURCE, AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON, allowsDependencyBlockedWake, allowsIssueInteractionWake, extractWakeCommentIds, verifyAddresseeInteractionWake, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
 import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
 import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
 import { AgentRunSlotsFull, assertNoExternalOverlapAndRunSlotFree } from "./run-slot-admission.js";
@@ -2637,6 +2637,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       void emitAgentTaskRun(db, queuedCommentClaim.run);
       return null;
     }
+    // MER-309: an addressee wake for a typed interaction may run while another
+    // agent owns the issue, but only while its card still needs it. Re-read
+    // the card with its row locked inside the claim transaction, so accept,
+    // reject, answer, withdraw or expiry either commits before the claim (and
+    // the run is refused) or waits until the run is already running.
+    const addresseeWakeShape =
+      !nativeReviewContext &&
+      !queuedCommentClaim &&
+      issueId !== null &&
+      readNonEmptyString(context.wakeReason) === ADDRESSEE_INTERACTION_WAKE_REASON &&
+      readNonEmptyString(context.source) === ADDRESSEE_INTERACTION_WAKE_SOURCE;
+    let addresseeClaimRefused = false;
     const claimed = queuedCommentClaim
       ? queuedCommentClaim.run
       : await withChatControlRecoveryGate(
@@ -2710,6 +2722,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
                 await assertNoExternalOverlapAndRunSlotFree(claimTx, run);
               });
+              const addresseeClaim = addresseeWakeShape && issueId && !issueClaim.ownsIssue;
+              if (addresseeClaim) {
+                // The issue row is locked by lockIssueExecutionClaim; the card row
+                // is locked NOWAIT here, because withdrawal writes the card
+                // without taking the issue lock.
+                const stillCurrent = await verifyAddresseeInteractionWake(claimDb, {
+                  companyId: run.companyId,
+                  issueId,
+                  agentId: run.agentId,
+                  contextSnapshot: context,
+                  lockInteraction: true,
+                });
+                if (!stillCurrent) {
+                  addresseeClaimRefused = true;
+                  return null;
+                }
+              }
               const bindIssueExecution = Boolean(issueId && issueClaim.ownsIssue);
               await Promise.all([
                 notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined }),
@@ -2763,6 +2792,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   : Promise.resolve(),
               ]);
               if (!claimedRun) throw new StaleClaimRollback();
+              if (addresseeClaim) {
+                // Commit-ordered evidence for the outcome check: this claim saw
+                // the card pending under its row lock. Stored timestamps alone
+                // cannot order a resolution against the claim, because the
+                // resolver captures resolvedAt before its own transaction. An
+                // append-only run event in the claim transaction survives the
+                // later runnerProfileJson rewrite at dispatch.
+                await appendHeartbeatRunEvent(claimDb, {
+                  companyId: claimedRun.companyId,
+                  runId: claimedRun.id,
+                  agentId: claimedRun.agentId,
+                  eventType: "lifecycle",
+                  stream: "system",
+                  level: "info",
+                  message: "Addressee card verified pending under the claim lock",
+                  payload: {
+                    addresseeAdmission: {
+                      interactionId: readNonEmptyString(context.interactionId),
+                      cardPendingUnderLock: true,
+                    },
+                  },
+                });
+              }
               if (run.wakeupRequestId) wakeupAlreadyClaimedInTx = true;
               if (bindIssueExecution) issueExecutionBoundInClaimTx = true;
               confirmRunAdmissionStillOpen(claimedRun);
@@ -2776,12 +2828,32 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           { deferClaimProfilePatch: !nativeReviewContext },
         ).catch((error: unknown) => {
           if (error instanceof StaleClaimRollback || error instanceof RunAdmissionClosedDuringClaim) return null;
+          // Contention on the card row defers the claim, exactly as the gate does for its own NOWAIT locks.
+          if (addresseeWakeShape && isExternalChatWaitAuthorizationContention(error)) return null;
           if (error instanceof AgentRunSlotsFull) {
             if (slots) slots.full = true;
             return null;
           }
           throw error;
         });
+    if (!claimed && addresseeClaimRefused) {
+      // The card stopped needing this agent after the staleness gate passed.
+      // Re-run the gate now so the run is cancelled with its ordinary effects
+      // instead of waiting queued for another pass.
+      const recheck = await runDispatch.cancelStaleQueuedRun({
+        runId: run.id,
+        companyId: run.companyId,
+        expectedStatus: "queued",
+      });
+      if (recheck.outcome === "cancelled") {
+        applyRunDispatchPostCommitEffects(recheck.postCommitEffects);
+        logger.info(
+          { runId: run.id, issueId, errorCode: recheck.errorCode },
+          "claimQueuedRun: cancelled addressee wake whose card changed before claim",
+        );
+      }
+      return null;
+    }
     if (!claimed) return null;
     const claimTxMs = Date.now() - claimTxStartMs;
     logger.info(
