@@ -11143,6 +11143,14 @@ export function issueRoutes(
                   "Verified outcomes must restore this source recovery without replacing another active recovery action.",
                 );
               }
+              if (settled.cause === "legacy_execution_requires_reconciliation") {
+                const blocker = await getExecutionBlocker(tx as unknown as Db, lockedIssue.companyId, lockedIssue.id, {
+                  lockedIssue,
+                });
+                if (blocker?.recoveryActionId !== settled.id || blocker.runId !== executionReconciliation.runId) {
+                  throw conflict("This settled recovery is no longer the task's execution blocker. Inspect the current run first.");
+                }
+              }
               await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: lockedIssue.companyId, issueId: lockedIssue.id });
               await notifyNativeRecoveryNotices(tx, { companyId: lockedIssue.companyId, issueId: lockedIssue.id });
               const [reopened] = await tx
