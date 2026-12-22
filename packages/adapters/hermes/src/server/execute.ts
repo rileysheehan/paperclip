@@ -311,6 +311,20 @@ function isHermesStatusLine(line: string): boolean {
   return RESUME_BANNER_LINE_REGEX.test(t) || SESSION_EXIT_WHOLE_LINE_REGEX.test(t);
 }
 
+/**
+ * Hermes refuses to resume a saved session when a launch flag differs from the one the session
+ * was created with (`-m/--model`, `--provider`, `-t/--toolsets`, ...): a usage error, exit 2,
+ * before any model work. The same command line is refused on every retry, so the saved session
+ * is dropped and the next run starts fresh with this run's flags (MER-3243). The text is
+ * Hermes's `_RESUME_POLICY_MISMATCH` (hermes_cli/gateway_chat.py) behind its `Error: ` prefix.
+ */
+const RESUME_POLICY_REFUSAL_PREFIX =
+  "Error: Resume retains gateway session policy; creation overrides are unsupported on resume.";
+
+function isResumePolicyRefusal(stderr: string): boolean {
+  return stderr.split("\n").some((line) => line.trim().startsWith(RESUME_POLICY_REFUSAL_PREFIX));
+}
+
 function parseHermesOutput(stdout: string, stderr: string): ParsedOutput {
   const combined = stdout + "\n" + stderr;
   const result: ParsedOutput = {};
@@ -521,7 +535,8 @@ export async function execute(
   // system is designed for human-attended interactive sessions.
   args.push("--yolo");
 
-  // Failed resumes remain failures. Do not infer a safe restart from CLI text.
+  // Failed resumes remain failures. Do not infer a safe restart from CLI text;
+  // a refused resume only drops the saved session (isResumePolicyRefusal).
   if (sessionId) args.push("--resume", sessionId);
   if (extraArgs?.length) args.push(...extraArgs);
 
@@ -672,6 +687,24 @@ export async function execute(
   if (persistSession && parsed.sessionId) {
     executionResult.sessionParams = { sessionId: parsed.sessionId };
     executionResult.sessionDisplayId = parsed.sessionId.slice(0, 16);
+  }
+
+  // The run still fails; only the refused session is forgotten, so a retry
+  // starts fresh instead of repeating the same refusal (MER-3243).
+  if (
+    sessionId &&
+    !result.timedOut &&
+    !result.signal &&
+    result.exitCode === 2 &&
+    isResumePolicyRefusal(result.stderr || "")
+  ) {
+    executionResult.clearSession = true;
+    delete executionResult.sessionParams;
+    delete executionResult.sessionDisplayId;
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Hermes refused to resume session ${sessionId} with this run's launch flags; the next run starts a fresh session (model=${model}).\n`,
+    );
   }
 
   return executionResult;
