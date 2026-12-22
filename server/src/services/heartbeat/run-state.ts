@@ -24,6 +24,7 @@ import {
   getTableColumns,
   gt,
   isNull,
+  inArray,
   or,
   sql,
   type SQL,
@@ -645,6 +646,16 @@ export type UsageTotals = {
   inputTokens: number;
   cachedInputTokens: number;
   outputTokens: number;
+};
+
+/**
+ * Conditions on a run's own task-session write (MER-2581).
+ * - `refuseNewer`: never replace or delete a row that a newer run on the same task has already written, so a late
+ *   write after the issue was released cannot undo the successor's session.
+ * Decided inside the write's transaction, after the issue row lock every task-session write takes.
+ */
+export type TaskSessionWriteGuard = {
+  refuseNewer?: boolean;
 };
 
 type SessionCompactionDecision = {
@@ -1942,6 +1953,27 @@ export function createHeartbeatRunState(db: Db) {
     };
   }
 
+  async function taskSessionWriteRefused(
+    tx: Db,
+    runId: string | null,
+    existingLastRunIds: Array<string | null>,
+    guard: TaskSessionWriteGuard | undefined,
+  ) {
+    if (!guard || !runId) return false;
+    const others = [...new Set(existingLastRunIds.filter((id): id is string => Boolean(id) && id !== runId))];
+    const rows = await tx
+      .select({ id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
+      .from(heartbeatRuns)
+      .where(inArray(heartbeatRuns.id, [runId, ...others]));
+    const own = rows.find((row) => row.id === runId);
+    if (guard.refuseNewer && own) {
+      const ownAt = own.createdAt.getTime();
+      return rows.some((row) => row.id !== runId &&
+        (row.createdAt.getTime() > ownAt || (row.createdAt.getTime() === ownAt && row.id > runId)));
+    }
+    return false;
+  }
+
   async function upsertTaskSession(input: {
     companyId: string;
     agentId: string;
@@ -1951,8 +1983,11 @@ export function createHeartbeatRunState(db: Db) {
     sessionDisplayId: string | null;
     lastRunId: string | null;
     lastError: string | null;
+    guard?: TaskSessionWriteGuard;
+    /** Write inside this transaction (as a savepoint), e.g. the run's own terminal status write (MER-2581). */
+    tx?: Db;
   }) {
-    return db.transaction(async (tx) => {
+    return (input.tx ?? db).transaction(async (tx) => {
       const [issue] = isCanonicalUuid(input.taskKey)
         ? await tx.select().from(issues).where(and(eq(issues.id, input.taskKey), eq(issues.companyId, input.companyId))).for("update")
         : [];
@@ -1965,6 +2000,9 @@ export function createHeartbeatRunState(db: Db) {
     // `agentSessions.close` deletes it. A run that finalizes after the plugin
     // closed its session must not re-create the row.
     if (!existing && PLUGIN_SESSION_TASK_KEY.test(input.taskKey)) return null;
+    if (await taskSessionWriteRefused(tx as unknown as Db, input.lastRunId, existing ? [existing.lastRunId] : [], input.guard)) {
+      return null;
+    }
     if (existing) {
       return tx
         .update(agentTaskSessions)
@@ -2005,8 +2043,11 @@ export function createHeartbeatRunState(db: Db) {
       adapterType?: string | null;
       expectedRunId?: string;
       includeIssueAliases?: boolean;
+      guard?: TaskSessionWriteGuard;
+      /** Clear inside this transaction (as a savepoint), e.g. the run's own terminal status write (MER-2581). */
+      tx?: Db;
     },
-  ) {
+  ): Promise<number | null> {
     const conditions = [
       eq(agentTaskSessions.companyId, companyId),
       eq(agentTaskSessions.agentId, agentId),
@@ -2041,13 +2082,18 @@ export function createHeartbeatRunState(db: Db) {
       conditions.push(eq(agentTaskSessions.adapterType, opts.adapterType));
     }
 
-    return db.transaction(async (tx) => {
+    return (opts?.tx ?? db).transaction(async (tx) => {
       if (opts?.taskKey && opts.expectedRunId && isCanonicalUuid(opts.taskKey)) {
         const [issue] = await tx.select().from(issues).where(eq(issues.id, opts.taskKey)).for("update");
         if (isConversation(issue)) {
           const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, opts.expectedRunId));
           if (run?.status === "cancelled" || run?.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return 0;
         }
+      }
+      if (opts?.guard && opts.expectedRunId) {
+        const rows = await tx.select({ lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(...conditions));
+        // null, not 0: the caller must tell "refused, write later" apart from "nothing to clear".
+        if (await taskSessionWriteRefused(tx as unknown as Db, opts.expectedRunId, rows.map((row) => row.lastRunId), opts.guard)) return null;
       }
       const goals = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
         .where(and(...conditions, sql`${agentTaskSessions.goalStatus} is not null`, sql`${agentTaskSessions.goalStatus} <> 'complete'`)).limit(1);
