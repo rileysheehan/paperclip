@@ -588,6 +588,11 @@ export async function execute(
   if (envWakeReason) env.PAPERCLIP_WAKE_REASON = envWakeReason;
   const envCommentId = cfgString(ctxContext.commentId) || cfgString(ctxContext.wakeCommentId) || cfgString(ctx.config?.commentId);
   if (envCommentId) env.PAPERCLIP_WAKE_COMMENT_ID = envCommentId;
+  // A native Agent Chat turn (web or a chat bound to it) carries the person's own
+  // messages, not a board brief; memory providers label it by this (MER-2063).
+  // Never inherited from config or the parent environment.
+  delete env.PAPERCLIP_CONVERSATION_TURN;
+  if (ctxContext.conversationMode === true) env.PAPERCLIP_CONVERSATION_TURN = "1";
 
   // ── Resolve working directory ──────────────────────────────────────────
   const workspace = ctx.context?.paperclipWorkspace;
@@ -673,15 +678,33 @@ export async function execute(
     executionResult.errorMessage = `Hermes exited with code ${result.exitCode}`;
   }
 
-  // Summary from agent response
-  if (parsed.response) {
-    executionResult.summary = parsed.response.slice(0, 2000);
+  // A run that crashed, timed out or was signalled has no final answer: its
+  // stdout is whatever Hermes printed before it stopped. It stays visible on
+  // the run (failed work is preserved), but it is marked partialOutput so the
+  // server never presents it as the user-facing response.
+  const completed =
+    !result.timedOut &&
+    !result.signal &&
+    result.exitCode === 0 &&
+    !executionResult.errorMessage;
+  const response = parsed.response || "";
+
+  // Summary from agent response (a bounded display string for run lists).
+  if (response) {
+    executionResult.summary = response.slice(0, 2000);
   }
 
   // Set resultJson so Paperclip can persist run metadata (used for UI display + auto-comments)
   executionResult.resultJson = {
-    result: parsed.response || "",
+    result: completed ? response : "",
     session_id: parsed.sessionId || null,
+    // The complete final answer. The server's presentation resolver prefers a
+    // marked adapter final over the bounded `summary`, so long answers reach
+    // the issue comment and any bound chat intact.
+    ...(completed && response
+      ? { finalResponse: { disposition: "final", text: response } }
+      : {}),
+    ...(!completed && response ? { partialOutput: response } : {}),
   };
 
   // Store session ID for next run

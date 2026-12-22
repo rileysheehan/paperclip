@@ -190,6 +190,9 @@ export const LEGACY_WITHHELD_RUN_COMMENT =
 export const RUN_PRESENTATION_RESOLVER_VERSION = "2";
 export const CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON =
   "allow_chat_run_presentation";
+/** A conversation turn's one post-answer notice (e.g. a runtime's learning summary), added after its answer was
+ * delivered. Published like the answer, to the chat the turn came from only. */
+export const CHAT_RUN_NOTICE_AUTHORIZATION_REASON = "allow_chat_run_notice";
 
 export type RunPresentationCommentAction = "reuse" | "create" | "none";
 export type { RunPresentationDecision } from "@paperclipai/shared";
@@ -254,7 +257,9 @@ function record(value: unknown): Record<string, unknown> {
 function requiresChatOriginProof(source: string): boolean {
   return source === "tool_action_review" || source === "issue.monitor" || source === "native_status_decision" ||
     source.startsWith("issue.comment") || source.startsWith("issue.interaction.") ||
-    source === "external_chat.interaction.resolve" || source === "connection_intent.resolved" || source === "issue.update";
+    source === "external_chat.interaction.resolve" || source === "connection_intent.resolved" || source === "issue.update" ||
+    // Delegated-work completion: the origin lineage decides (MER-2063).
+    source === "issue.children_completed" || source === "issue.blockers_resolved";
 }
 
 export function isExternalChatPresentationContext(
@@ -267,7 +272,8 @@ export function isExternalChatPresentationContext(
     typeof context.source === "string" ? context.source.trim() : "";
   // Approvals and Board comments also resume ordinary internal tasks. Only
   // durable source-run or mirrored-comment proof authorizes an external reply.
-  if (requiresChatOriginProof(source))
+  // An Agent Chat completion turn needs the same proof (MER-2063 phase 3).
+  if (requiresChatOriginProof(source) || context.wakeReason === "chat_task_completed")
     return verifiedToolReviewChatOrigin;
   return (
     source.startsWith("chat:") ||
@@ -279,7 +285,8 @@ export function isExternalChatPresentationContext(
 export function isChatOriginPublicationCandidate(contextSnapshot: unknown): boolean {
   const context = record(contextSnapshot);
   const source = typeof context.source === "string" ? context.source.trim() : "";
-  return requiresChatOriginProof(source) || isExternalChatPresentationContext(contextSnapshot);
+  return requiresChatOriginProof(source) || context.wakeReason === "chat_task_completed" ||
+    isExternalChatPresentationContext(contextSnapshot);
 }
 
 /**
@@ -626,10 +633,15 @@ export function resolveHeartbeatRunResponse(input: {
       } satisfies ResolvedHeartbeatRunResponse;
     }
 
-    const legacyText =
-      readCommentText(resultJson.summary) ??
-      readCommentText(resultJson.result) ??
-      readCommentText(resultJson.message);
+    // An adapter that marks its output partial (the run crashed, timed out or
+    // was signalled before a final answer) has no response to present; its
+    // summary stays on the run for diagnostics only.
+    const partial = readCommentText(resultJson.partialOutput) !== null;
+    const legacyText = partial
+      ? null
+      : readCommentText(resultJson.summary) ??
+        readCommentText(resultJson.result) ??
+        readCommentText(resultJson.message);
     if (allowCompatibility && legacyText && !NARRATION_OPENERS.test(legacyText.trimStart())) {
       return {
         text: legacyText,
