@@ -156,6 +156,21 @@ export type QueuedRunFacts = {
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
   isInteractionWake: boolean;
+  /**
+   * True only for a server-issued `interaction_pending` wake whose named
+   * interaction the adapter re-read under the issue lock: same company and
+   * issue, still `pending`, addressed to this run's agent, and still inside
+   * that interaction's resolver audience for the agent. The addressee owns the
+   * answer while the worker keeps the issue, so this excuses the assignee
+   * check and the in-review participant check (who may RUN). It does not
+   * bypass terminal status, execution-lock or resolved-continuation gates. It
+   * admits a run only: it adds no write authority beyond what any agent that
+   * can already run on the issue has. Advancing a stage is checked at write
+   * time (`applyIssueExecutionPolicyTransition`) and a card's answer against
+   * its own resolver audience; who may replace an execution policy is a
+   * separate, pre-existing route permission (Mercury MER-317).
+   */
+  isVerifiedAddresseeInteractionWake?: boolean;
   isAuthorizedSourceScopedRecovery: boolean;
   isNonAssigneeWorkspaceBusyRetry: boolean;
 
@@ -180,6 +195,7 @@ type OwnershipFacts = {
   issueAssigneeAgentId: string | null;
   isNonAssigneeWorkspaceBusyRetry: boolean;
   isInteractionWake?: boolean;
+  isVerifiedAddresseeInteractionWake?: boolean;
   isCurrentReviewParticipant?: boolean;
   isAuthorizedSourceScopedRecovery?: boolean;
 };
@@ -195,6 +211,7 @@ function decideIssueOwnership(facts: OwnershipFacts): OwnershipOutcome {
   if (facts.issueAssigneeAgentId === facts.runAgentId) return "current_owner";
   if (facts.isNonAssigneeWorkspaceBusyRetry) return "current_owner";
   if (facts.isInteractionWake) return "current_owner";
+  if (facts.isVerifiedAddresseeInteractionWake) return "current_owner";
   if (facts.isCurrentReviewParticipant) return "current_owner";
   if (facts.isAuthorizedSourceScopedRecovery) return "current_owner";
   return "reassigned";
@@ -586,6 +603,7 @@ export function decideQueuedRunStaleness(
     issueAssigneeAgentId: facts.issueAssigneeAgentId,
     isNonAssigneeWorkspaceBusyRetry: facts.isNonAssigneeWorkspaceBusyRetry,
     isInteractionWake: facts.isInteractionWake,
+    isVerifiedAddresseeInteractionWake: facts.isVerifiedAddresseeInteractionWake === true,
     isCurrentReviewParticipant:
       facts.reviewParticipant.isInReview &&
       facts.reviewParticipant.participantIsAgent &&
@@ -690,7 +708,10 @@ export function decideQueuedRunStaleness(
   const participantOutcome = decideReviewParticipant({
     ...facts.reviewParticipant,
     runAgentId: facts.runAgentId,
-    bypass: facts.wakeCommentIdPresent,
+    // A verified addressee may run its card's bounded work during another
+    // agent's review stage (MER-233: routing and read-only recovery asks).
+    // Stage decisions stay with the participant at mutation time.
+    bypass: facts.wakeCommentIdPresent || facts.isVerifiedAddresseeInteractionWake === true,
   });
   if (participantOutcome === "participant_changed") {
     return {
