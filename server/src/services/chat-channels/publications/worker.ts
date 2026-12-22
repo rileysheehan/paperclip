@@ -123,6 +123,21 @@ type PublicationWorkerOptions = Pick<ReturnType<typeof createChatPublicationRepl
   tryProcessTeamsFilePublication: ReturnType<typeof createTeamsFileDelivery>["tryProcessTeamsFilePublication"];
   withCredentialMutationLease: ReturnType<typeof chatCredentialMutationLease>;
 };
+/** Telegram does not notify for an edit; a reply slower than this must ring. */
+/**
+ * Telegram never notifies for an edit. When an operator sets
+ * PAPERCLIP_CHAT_TELEGRAM_RING_AFTER_MS, a final answer or ask that arrives at
+ * least that long after its "…is working…" placeholder is posted as a new
+ * message (which rings) and the placeholder is retired after delivery. Unset,
+ * replies edit the placeholder in place as before.
+ */
+export function telegramRingAfterMs(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = env.PAPERCLIP_CHAT_TELEGRAM_RING_AFTER_MS?.trim();
+  if (!raw) return null;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
 export function createChatPublicationWorker(db: Db, options: PublicationWorkerOptions) {
   const { CAPABILITIES, authorizeRetainedChatSourcePublication, claimPublicationTransportAuthorization, closeProgressToReplace, commitTaskControlCompletion, currentTaskControlPayload, endpointRecord, ensureDurablePublicationTransport, finalizePublicationFailure, hasCommittedTaskControlCompletion, hasTelegramStopSubscription, inboundWakePublicationToReplace, interactionPromptPublicationToReplace, interactionResolutionPublicationToReplace, nonDirectDestinationAllowed, postSafePublication, processReceiptReaction, progressSupersededByFastResponse, recordSlackFileUploadReceipt, redactError, reserveTelegramPublicationDraft, runOwnershipMilestoneSupersessionReason, runProgressSupersededByPublishedInteraction, runPublicationToReplace, runtimeContextForRecord, scheduleMessageProcessing, settleGitHubAutomaticPublication, stageSlackFilePublicationSuccess, taskStatusPublicationToReplace, tryProcessTeamsFilePublication, withCredentialMutationLease, receiptReactionCompletionRunId } = options;
 
@@ -362,6 +377,30 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
     }
   }
 
+  /** How long a provider message has been visible, from its first publication. */
+  async function providerMessageAgeMs(
+    publication: typeof chatPublications.$inferSelect,
+    providerMessageId: string,
+  ): Promise<number> {
+    const [first] = await db
+      .select({ createdAt: chatPublications.createdAt })
+      .from(chatPublications)
+      .where(
+        and(
+          eq(chatPublications.conversationId, publication.conversationId),
+          eq(chatPublications.providerMessageId, providerMessageId),
+        ),
+      )
+      .orderBy(chatPublications.createdAt)
+      .limit(1);
+    // How long the person waited between the placeholder appearing and this
+    // reply being ready. Measured from durable timestamps, not worker latency,
+    // so a backlog or retry does not turn a fast reply into a new message.
+    return first
+      ? new Date(publication.createdAt).getTime() - new Date(first.createdAt).getTime()
+      : 0;
+  }
+
   async function processSelectedPublication(
     selectedPublication: typeof chatPublications.$inferSelect,
   ): Promise<void> {
@@ -416,12 +455,19 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
               ),
             ),
           ),
-          inArray(chatPublications.state, [
-            "pending",
-            "retry",
-            "streaming",
-            "delivery_unknown",
-          ]),
+          or(
+            inArray(chatPublications.state, ["pending", "retry", "streaming"]),
+            // An unconfirmed send keeps the lane closed so nothing can overtake
+            // or duplicate it, with one exception: a transient progress
+            // placeholder ("queued" / "working"). Holding a final answer
+            // behind an unknown placeholder froze the whole conversation until
+            // an operator acted. Later replies post as new messages instead;
+            // the worst case is one stale placeholder, never a second answer.
+            and(
+              eq(chatPublications.state, "delivery_unknown"),
+              sql`coalesce(${chatPublications.payload}->>'progressState', '') not in ('queued', 'working')`,
+            ),
+          ),
         ),
       )
       .limit(1)
@@ -705,13 +751,13 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                 endpoint,
               );
               const freshSlackAnswer = endpoint.provider === "slack" && slackAnswerNeedsFreshReply(publication, payload);
-              const replaceProviderMessageId = !freshSlackAnswer && endpoint.provider !== "imessage-photon" && CAPABILITIES[endpoint.provider]
-                .messageEdits
+              const canEdit = !freshSlackAnswer && endpoint.provider !== "imessage-photon" && CAPABILITIES[endpoint.provider].messageEdits;
+              const resolutionTarget = canEdit && !closedProgress
+                ? await interactionResolutionPublicationToReplace(publication, payload)
+                : null;
+              // Progress placeholders that this publication would overwrite.
+              const placeholderTarget = canEdit && !resolutionTarget
                 ? (closedProgress?.providerMessageId ??
-                  (await interactionResolutionPublicationToReplace(
-                    publication,
-                    payload,
-                  )) ??
                   (await interactionPromptPublicationToReplace(
                     publication,
                     payload,
@@ -720,9 +766,25 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                   (await inboundWakePublicationToReplace(
                     publication,
                     payload,
-                  )) ??
-                  (await taskStatusPublicationToReplace(publication, payload)))
+                  )))
                 : null;
+              // Telegram never notifies for an edit. When a slow turn's answer
+              // or ask would silently overwrite its "…is working…" placeholder,
+              // post it as a new message (which rings) and retire the
+              // placeholder after delivery instead.
+              const ringAfterMs = telegramRingAfterMs();
+              const pingAsNewMessage =
+                endpoint.provider === "telegram" &&
+                placeholderTarget !== null &&
+                !["queued", "working"].includes(String(payload.progressState ?? "")) &&
+                ringAfterMs !== null &&
+                (await providerMessageAgeMs(publication, placeholderTarget)) >= ringAfterMs;
+              const replaceProviderMessageId = canEdit
+                ? (resolutionTarget ??
+                  (pingAsNewMessage ? null : placeholderTarget) ??
+                  (pingAsNewMessage ? null : await taskStatusPublicationToReplace(publication, payload)))
+                : null;
+              const retireProviderMessageId = pingAsNewMessage ? placeholderTarget : null;
               const authorizationClaim =
                 await claimPublicationTransportAuthorization({
                   credentialLease,
@@ -821,6 +883,7 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                 publication,
                 payload,
                 replaceProviderMessageId,
+                retireProviderMessageId,
                 telegramDraftControl: telegramDraft?.control,
                 beforePhotonWrite: () => db.transaction(async (tx) => {
                   await credentialLease.assertOwned(tx);

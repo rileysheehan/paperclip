@@ -25,6 +25,8 @@ import { credentialFingerprint } from "./chat-channels/credential-fingerprint.js
 import { createChatSdkMessageReceiver } from "./chat-channels/runtime/sdk-messages.js";
 import { admitDiscordSdkMessage } from "./chat-channels/discord/messages.js";
 import { resolveInboundConversationBinding } from "./chat-channels/inbound/conversation-binding.js";
+import { agentChatBindingEnabled, agentChatBindingRequested, findAgentChatConversation, openAgentChatConversation } from "./chat-channels/inbound/agent-chat-binding.js";
+import { inboundVoiceCommentText, transcribeInboundVoice } from "./chat-channels/inbound/voice-transcription.js";
 import { githubResponseCommentService } from "./chat-github-response-comments.js";
 import { createSpekoChannelService, authorizeSpekoPublicVoiceTask, replaceSpekoChannelRuntime, SPEKO_CONVERSATION_IS_LINEAR } from "./chat-channels/speko/runtime.js";
 import { prepareDiscordRuntimeCommand } from "./chat-channels/discord/runtime-commands.js";
@@ -130,6 +132,8 @@ import { createDiscordCommands } from "./chat-channels/discord/commands.js";
 import { createSlackTaskStart } from "./chat-channels/slack/task-start.js";
 import { createGitHubWebhookIngress } from "./chat-channels/github/webhook-ingress.js";
 import { createSlackSessionStop } from "./chat-channels/slack/session-stop.js";
+import { enqueueChatRunMilestones } from "./chat-run-publications.js";
+import { createTelegramForeignUpdates } from "./chat-channels/telegram/foreign-updates.js";
 import { createTelegramMaintenance } from "./chat-channels/telegram/maintenance.js";
 import type { EndpointRow, DbTransaction, DbOrTransaction, RuntimeContext, LifecycleRuntimeFence, InboundRuntimeContext, InternalSetupState } from "./chat-channels/runtime-types.js";
 import { createChatFailedRunRetry } from "./chat-channels/failed-run-retry.js";
@@ -1030,6 +1034,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     admit: handlePhotonEvent,
     notify: id => { receiverWork?.changed(id); },
   });
+  const { handleTelegramForeignUpdate } = createTelegramForeignUpdates(db);
   const { handleTelegramGenerationStopped, reserveTelegramPublicationDraft } = createTelegramPublicationDrafts(db, { runtimeCallbackRecord, runtimeCallbackEndpoint, runtimeFor, runtime, runtimeContexts, credentialFingerprint, authorizeRetainedChatSourcePublication });
   const { recordSlackFileUploadReceipt, stageSlackFilePublicationSuccess, processPendingSlackFileUploadReceipts, nextSlackReceiptAt } = createSlackFileReceipts(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runtimeFor, isExplicitOperatorPublication, recordExactOutboundPublicationLink });
   const { processPendingSlackSessionSyncs } = createSlackSessionStatus(db, { endpointRecord, withCredentialMutationLease, runtimeCallbackEndpoint, nonDirectDestinationAllowed, runIdFromMilestonePublication, resolveCredentials, fetchImpl, redactError, get slackSessionSyncSelectionBarrier() { return options.slackSessionSyncSelectionBarrier; } });
@@ -1301,6 +1306,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                         runtimeCallbackEndpoint,
                         invalidateRuntime,
                       })
+                  : undefined,
+              onTelegramForeignUpdate:
+                record.endpoint.provider === "telegram"
+                  ? (event) => handleTelegramForeignUpdate(event)
                   : undefined,
               onReaction:
                 record.endpoint.capabilities.reactions === true ||
@@ -1694,6 +1703,14 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     // new-message handler. The trigger is policy metadata, not provider event
     // identity, so it must not defeat durable deduplication.
     const { githubAutomatic, githubIssue, githubManual, providerEventId, surfaceKind, addressed, eventKind, endpointRuntime, nativeInboundAttachments, unavailableTeamsReferences, providerSentAt, providerUrl, normalized, redactedDestinationNormalized } = await prepareInboundEnvelope({ endpoint, thread, message, trigger, receiptReactionSupported, recoveredProviderUrl, runtimeContext, providerUpdateId, admittedDeliveryId, suppressSetupDestinationActivation, slackSlashControl });
+    // A Telegram voice note becomes words before it becomes a comment, outside
+    // any lock (MER-2063 phase 3): opt-in via PAPERCLIP_CHAT_TRANSCRIBE_COMMAND.
+    const voiceResult = await transcribeInboundVoice({
+      provider: endpoint.provider,
+      text: message.text,
+      attachments: nativeInboundAttachments as unknown as Parameters<typeof transcribeInboundVoice>[0]["attachments"],
+    });
+    const voiceCommentText = voiceResult ? inboundVoiceCommentText(voiceResult) : null;
     const reorderWindow = INGRESS_REORDER_WINDOW_MS[endpoint.provider];
     const scheduledAt =
       ingressOnly && reorderWindow
@@ -1999,6 +2016,44 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               ? async (conversationId, state) => state === "completed" && hasCommittedTaskControlCompletion(conversationId)
               : undefined,
         });
+      // Agent Chat binding (MER-2063): a linked person's direct messages
+      // continue their one Agent Chat conversation with this endpoint's agent.
+      // A binding left over from per-conversation task mode is not continued.
+      const agentChatUserId =
+        agentChatBindingRequested(endpoint, thread, surfaceKind, principalResolution.userId) &&
+        (await agentChatBindingEnabled(db))
+          ? principalResolution.userId
+          : null;
+      if (agentChatUserId) {
+        const target = await findAgentChatConversation(db, {
+          companyId: endpoint.companyId, agentId: endpoint.assignedAgentId, userId: agentChatUserId,
+        });
+        if (existingConversation?.issueId !== target?.id) {
+          // The thread's newest binding is not the Agent Chat (a task row left
+          // from per-task mode, live or already finished, which the resolver
+          // then reports as no binding at all): continue the Agent Chat's own
+          // live binding on this thread if there is one, so /stop and /status
+          // still find it (Vasco's MER-2292 re-check).
+          const live = target
+            ? await db
+                .select()
+                .from(chatConversations)
+                .where(and(
+                  eq(chatConversations.companyId, endpoint.companyId),
+                  eq(chatConversations.endpointId, endpoint.id),
+                  eq(chatConversations.externalConversationId, thread.channelId),
+                  eq(chatConversations.externalThreadId, thread.id),
+                  eq(chatConversations.issueId, target.id),
+                  inArray(chatConversations.state, ["active", "waiting"]),
+                ))
+                .orderBy(desc(chatConversations.sessionGeneration))
+                .limit(1)
+                .then((rows) => rows[0] ?? null)
+            : null;
+          existingConversation = live;
+          existingIssue = live ? target : null;
+        }
+      }
       const telegramControls = endpoint.provider === "telegram"
         ? telegramInboundControls(message.text, surfaceKind, {
             botUsername: endpoint.botUsername,
@@ -2006,10 +2061,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             hasAttachments: Boolean(message.attachments?.length),
           })
         : null;
-      const controlCommand = telegramControls
+      const rawControlCommand = telegramControls
         ? telegramControls.controlCommand
         : isLinear ? linearControlCommand(message.text) : null;
-      const guidanceCommand = telegramControls?.guidanceCommand ?? null;
+      // In Agent Chat, /new is the conversation's own reset command: it is
+      // delivered as the message "/new", exactly as typed in Paperclip.
+      // In Agent Chat there is nothing to close: /close only says so, it never detaches a turn.
+      const agentChatClose = Boolean(agentChatUserId) && rawControlCommand === "close";
+      const controlCommand = agentChatUserId && (rawControlCommand === "new" || rawControlCommand === "close") ? null : rawControlCommand;
+      const guidanceCommand = agentChatClose ? "agent_chat_close" : telegramControls?.guidanceCommand ?? null;
       const bypassesControlChronology = telegramControls?.bypassesControlChronology ?? (controlCommand === "status" || controlCommand === "stop");
       const endpointAllowed =
         endpoint.status === "verifying" || endpoint.status === "active";
@@ -2186,7 +2246,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 )
                 .then((rows) => rows[0]?.name ?? "this agent")
             : null;
-        const responseText = telegramGuidanceResponse(guidanceCommand, endpoint.botUsername, assignedAgentName);
+        const responseText = guidanceCommand === "agent_chat_close"
+          ? "Nothing to close here. /stop ends this turn; /new starts fresh."
+          : telegramGuidanceResponse(guidanceCommand, endpoint.botUsername, assignedAgentName);
         const publicationBinding =
           existingConversation && existingIssue
             ? { conversation: existingConversation, issue: existingIssue }
@@ -2272,6 +2334,133 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
 
       if (controlCommand) {
         const isTelegramForumTopic = telegramControls?.isForumTopic === true;
+        // /stop cancels the bound task's current run. Only a linked person may
+        // stop work, and only the run that is executing this conversation's
+        // task right now. The cancelled run's own "stopped at your request"
+        // milestone settles its placeholder, so no second reply is staged.
+        let stopRunId: string | null = null;
+        // Telegram: the comments of this person's earlier messages in this conversation (Telegram order), whose
+        // accepted-but-not-running turns /stop also cancels (MER-3246). Empty: nothing is selected by delivery time.
+        let stopSourceCommentIds: string[] = [];
+        if (
+          controlCommand === "stop" &&
+          endpoint.provider === "telegram" &&
+          existingConversation &&
+          existingIssue &&
+          principalResolution.userId &&
+          // An Agent Chat turn is stopped only by the person whose conversation it is.
+          (!existingIssue.conversationAgentId || existingIssue.conversationUserId === principalResolution.userId) &&
+          options.heartbeat.cancelRun
+        ) {
+          const [current] = await db
+            .select({ runId: issues.executionRunId })
+            .from(issues)
+            .where(and(eq(issues.id, existingIssue.id), eq(issues.companyId, endpoint.companyId), eq(issues.assigneeAgentId, endpoint.assignedAgentId)));
+          const [run] = current?.runId
+            ? await db
+                .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+                .from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, current.runId), eq(heartbeatRuns.companyId, endpoint.companyId), eq(heartbeatRuns.agentId, endpoint.assignedAgentId)))
+            : [];
+          if (run && ["queued", "running", "scheduled_retry"].includes(run.status)) stopRunId = run.id;
+          // MER-2063 (Vasco, MER-2461): a turn still waiting for a run slot is not the issue's execution run yet (the
+          // queue stamps executionRunId only once a run starts), so on Telegram /stop also takes a queued or retrying
+          // run of this agent that was woken by THIS person's own earlier message in THIS conversation. Provenance: the
+          // run's wake comment is linked inbound to this conversation and authored by the stopping user, with no agent
+          // author, so board, timer and agent-comment runs never qualify. Ordering: that message's Telegram sequence
+          // (message_id, increasing within a chat) is before the /stop's, so a delayed /stop never stops a newer turn.
+          // A message without a provider sequence is never selected. Without this, a /stop sent while the turn showed
+          // "queued" answered "Nothing is running" and the turn ran later anyway (2026-11-14).
+          // message_id is only ordered within ONE Telegram chat (Vasco, MER-2525). A basic group that migrates to a
+          // supergroup keeps this conversation and its older inbound links, but restarts the numbering in the new chat.
+          // So the sequence is compared only when the source and the /stop come from the same chat. A source from a
+          // different chat qualifies only when that chat is the migrated predecessor of the /stop's chat on this
+          // endpoint (its resource records migratedTo = the /stop's chat): the old group accepts no messages after
+          // migration, so all of its messages precede any message in the supergroup. A source or /stop whose chat is
+          // unknown is never selected.
+          const telegramChatOf = (value: unknown) => typeof value === "string" && value.length > 0
+            ? value.replace(/^telegram:/, "")
+            : null;
+          const stopEvent = endpoint.provider === "telegram"
+            ? (activeDelivery.normalizedEvent as {
+                message?: { providerMessageSequence?: unknown };
+                conversation?: { externalConversationId?: unknown };
+              } | null)
+            : null;
+          const stopSequence = (() => {
+            const value = stopEvent?.message?.providerMessageSequence;
+            return typeof value === "number" && Number.isSafeInteger(value) ? value : null;
+          })();
+          const stopChat = telegramChatOf(stopEvent?.conversation?.externalConversationId);
+          const sourceChat = sql`regexp_replace(${chatDeliveries.normalizedEvent} #>> '{conversation,externalConversationId}', '^telegram:', '')`;
+          const earlierThanStop = sql`case
+            when jsonb_typeof(${chatDeliveries.normalizedEvent} #> '{message,providerMessageSequence}') is distinct from 'number'
+              or ${sourceChat} is null or ${sourceChat} = ''
+              then false
+            when ${sourceChat} = ${stopChat}
+              then (${chatDeliveries.normalizedEvent} #>> '{message,providerMessageSequence}')::numeric < ${stopSequence}
+            else exists (
+              select 1 from ${chatEndpointResources}
+              where ${chatEndpointResources.companyId} = ${endpoint.companyId}
+                and ${chatEndpointResources.endpointId} = ${endpoint.id}
+                and ${chatEndpointResources.type} = 'chat'
+                and ${chatEndpointResources.providerResourceId} = ${sourceChat}
+                and ${chatEndpointResources.metadata} ->> 'migratedTo' = ${stopChat}
+            ) end`;
+          if (stopSequence !== null && stopChat !== null && principalResolution.userId) {
+            stopSourceCommentIds = await db
+              .select({ commentId: chatMessageLinks.commentId })
+              .from(chatMessageLinks)
+              .innerJoin(issueComments, and(
+                eq(issueComments.id, chatMessageLinks.commentId),
+                eq(issueComments.companyId, endpoint.companyId),
+                eq(issueComments.issueId, existingIssue.id),
+                eq(issueComments.authorUserId, principalResolution.userId),
+                isNull(issueComments.authorAgentId),
+              ))
+              .innerJoin(chatDeliveries, eq(chatDeliveries.id, chatMessageLinks.deliveryId))
+              .where(and(
+                eq(chatMessageLinks.companyId, endpoint.companyId),
+                eq(chatMessageLinks.endpointId, endpoint.id),
+                eq(chatMessageLinks.conversationId, existingConversation.id),
+                eq(chatMessageLinks.direction, "inbound"),
+                ne(chatDeliveries.id, activeDelivery.id),
+                earlierThanStop,
+              ))
+              .then((rows) => rows.flatMap((row) => (row.commentId ? [row.commentId] : [])));
+          }
+          if (!stopRunId && stopSequence !== null && stopChat !== null && existingConversation && principalResolution.userId) {
+            const [pending] = await db
+              .select({ id: heartbeatRuns.id })
+              .from(heartbeatRuns)
+              .innerJoin(chatMessageLinks, and(
+                eq(chatMessageLinks.companyId, endpoint.companyId),
+                eq(chatMessageLinks.endpointId, endpoint.id),
+                eq(chatMessageLinks.conversationId, existingConversation.id),
+                eq(chatMessageLinks.direction, "inbound"),
+                sql`${chatMessageLinks.commentId}::text = ${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
+              ))
+              .innerJoin(issueComments, and(
+                eq(issueComments.id, chatMessageLinks.commentId),
+                eq(issueComments.companyId, endpoint.companyId),
+                eq(issueComments.issueId, existingIssue.id),
+                eq(issueComments.authorUserId, principalResolution.userId),
+                isNull(issueComments.authorAgentId),
+              ))
+              .innerJoin(chatDeliveries, eq(chatDeliveries.id, chatMessageLinks.deliveryId))
+              .where(and(
+                eq(heartbeatRuns.companyId, endpoint.companyId),
+                eq(heartbeatRuns.agentId, endpoint.assignedAgentId),
+                inArray(heartbeatRuns.status, ["queued", "scheduled_retry"]),
+                sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${existingIssue.id}`,
+                ne(chatDeliveries.id, activeDelivery.id),
+                earlierThanStop,
+              ))
+              .orderBy(desc(heartbeatRuns.createdAt))
+              .limit(1);
+            if (pending) stopRunId = pending.id;
+          }
+        }
         const taskLabel = existingIssue
           ? `${existingIssue.identifier}: ${existingIssue.title}`
           : "No task is active in this conversation.";
@@ -2283,6 +2472,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             issueId: existingIssue.id,
             principalId: principalResolution.principal.id,
             beforeTimestamp: activeDelivery.createdAt,
+            // Telegram selects by message order above, not delivery time: its one run is stopped below, and only the
+            // receipts of this person's earlier messages are cancelled here.
+            onlySourceCommentIds: endpoint.provider === "telegram" ? stopSourceCommentIds : undefined,
             reason: endpoint.provider === "imessage-photon" ? "Stopped from iMessage" : "Stopped from chat",
             lockCurrentPrincipalAuthorization,
             heartbeat: options.heartbeat,
@@ -2303,19 +2495,21 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           }
         }
         const responseText =
-          controlCommand === "status"
-            ? existingIssue
-              ? `${taskLabel} — ${existingIssue.status}`
-              : taskLabel
-            : controlCommand === "stop"
-              ? existingIssue
+          controlCommand === "stop"
+            ? !principalResolution.userId
+              ? "Only a linked Paperclip account can stop work."
+              : existingIssue
                 ? stopOutcome &&
                   (stopOutcome.stoppedRuns > 0 ||
                     stopOutcome.cancelledWakeups > 0 ||
                     stopOutcome.cancelledInboundActions > 0)
                   ? `Stopped active work on ${existingIssue.identifier}.`
-                  : `No active run to stop on ${existingIssue.identifier}.`
-                : "No task is active in this conversation."
+                  : agentChatUserId ? "Nothing is running right now." : "Nothing is running in this conversation right now."
+                : "No task is active. Send a message to start one."
+            : controlCommand === "status"
+            ? existingIssue
+              ? `${taskLabel} — ${existingIssue.status}`
+              : taskLabel
             : controlCommand === "new"
               ? isTelegramForumTopic
                 ? telegramForumControlResponse("new", taskLabel, Boolean(existingIssue), Boolean(existingConversation))
@@ -2323,7 +2517,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               : existingConversation
                 ? isTelegramForumTopic
                   ? telegramForumControlResponse("close", taskLabel, Boolean(existingIssue), true)
-                  : "This chat conversation is closed. Send another message to start a new task."
+                  : agentChatUserId
+                    ? "Nothing to close here. /stop ends this turn; /new starts fresh."
+                    : "This chat conversation is closed. Send another message to start a new task."
                 : "No task is active. Send a message to start one.";
         const publicationBinding =
           existingConversation && existingIssue
@@ -2350,6 +2546,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 updatedAt: new Date(),
               })
               .where(eq(chatDeliveries.id, activeDelivery.id));
+            if (stopRunId) return true;
             await stageAuthorizedTaskControlPublication(tx, {
               companyId: endpoint.companyId,
               endpointId: endpoint.id,
@@ -2366,6 +2563,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
             return true;
           });
           if (!staged) return;
+          if (stopRunId && options.heartbeat.cancelRun) {
+            await options.heartbeat.cancelRun(stopRunId, "Stopped from the bound chat conversation", {
+              errorCode: "chat_session_stopped",
+              eventMessage: "run cancelled from chat",
+              resultJson: { cancelledByActorType: "user", cancelledByUserId: principalResolution.userId },
+              eventPayload: { endpointId: endpoint.id, conversationId: publicationBinding.conversation.id, provider: endpoint.provider },
+            });
+            await enqueueChatRunMilestones(db, { publicBaseUrl: getPublicBaseUrl() });
+          }
         } else {
           const effectContext =
             runtimeContext ??
@@ -2419,10 +2625,110 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         taskUserId: string | null,
       ) => {
         let conversation = existingConversation;
+        // Agent Chat binding is decided again from the LOCKED endpoint and
+        // principal (MER-2063 phase 3, Vasco's MER-2281 review): the pre-lock
+        // opt-in and link may have changed. A binding to an Agent Chat
+        // conversation is continued only while it is this person's
+        // conversation with this endpoint's agent and the endpoint still opts
+        // in; otherwise it is not reused.
+        const lockedAgentChatUserId =
+          taskUserId &&
+          agentChatBindingRequested(taskEndpoint, thread, surfaceKind, taskUserId) &&
+          (await agentChatBindingEnabled(taskTx as unknown as Db))
+            ? taskUserId
+            : null;
+        if (conversation) {
+          const [bound] = await taskTx
+            .select({ conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId })
+            .from(issues)
+            .where(and(eq(issues.id, conversation.issueId), eq(issues.companyId, taskEndpoint.companyId)));
+          if (
+            bound?.conversationAgentId &&
+            !(lockedAgentChatUserId &&
+              bound.conversationUserId === lockedAgentChatUserId &&
+              bound.conversationAgentId === taskEndpoint.assignedAgentId)
+          ) {
+            conversation = null;
+          }
+        }
         if (conversation) {
           await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: conversation.issueId });
         }
-        if (!conversation) {
+        const agentChatIssue =
+          !conversation && lockedAgentChatUserId
+            ? await openAgentChatConversation(db, taskTx, {
+                companyId: taskEndpoint.companyId, agentId: taskEndpoint.assignedAgentId, userId: lockedAgentChatUserId,
+              }, inboundActivityPublications)
+            : null;
+        if (!conversation && agentChatIssue) {
+          // One live binding per Agent Chat conversation and thread: an earlier
+          // row for it (left behind when the endpoint opted out and back in)
+          // is continued, never duplicated. Two live rows for one issue would
+          // publish its cards twice and wake approvals on the older row's
+          // stale inbound message (MER-2063 phase 3).
+          const prior = await taskTx
+            .select()
+            .from(chatConversations)
+            .where(and(
+              eq(chatConversations.companyId, endpoint.companyId),
+              eq(chatConversations.endpointId, endpoint.id),
+              eq(chatConversations.externalConversationId, thread.channelId),
+              eq(chatConversations.externalThreadId, thread.id),
+              eq(chatConversations.issueId, agentChatIssue.id),
+              inArray(chatConversations.state, ["active", "waiting"]),
+            ))
+            .orderBy(desc(chatConversations.sessionGeneration))
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+          if (prior) {
+            await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: agentChatIssue.id });
+            await taskTx
+              .update(chatConversations)
+              .set({ lastActivityAt: new Date(), updatedAt: new Date() })
+              .where(eq(chatConversations.id, prior.id));
+            conversation = prior;
+          }
+        }
+        if (!conversation && agentChatIssue) {
+          const sessionGeneration = (latestConversation?.sessionGeneration ?? 0) + 1;
+          await notifyChatRunMilestones(taskTx, { companyId: taskEndpoint.companyId, issueId: agentChatIssue.id });
+          await taskTx
+            .insert(chatConversations)
+            .values({
+              companyId: endpoint.companyId,
+              endpointId: endpoint.id,
+              resourceId: resource.id,
+              issueId: agentChatIssue.id,
+              externalConversationId: thread.channelId,
+              externalThreadId: thread.id,
+              sessionGeneration,
+              externalLabel: resource.label,
+              providerUrl,
+              isDirectMessage: thread.isDM,
+              communicationGuidance: buildChatCommunicationGuidance({
+                provider: taskEndpoint.provider,
+                isDirectMessage: thread.isDM,
+                communicationInstructions: taskEndpoint.communicationInstructions,
+              }),
+              state: "active",
+              lastActivityAt: new Date(),
+            })
+            .onConflictDoNothing();
+          conversation = await taskTx
+            .select()
+            .from(chatConversations)
+            .where(
+              and(
+                eq(chatConversations.endpointId, endpoint.id),
+                eq(chatConversations.externalConversationId, thread.channelId),
+                eq(chatConversations.externalThreadId, thread.id),
+                eq(chatConversations.sessionGeneration, sessionGeneration),
+              ),
+            )
+            .then((rows) => rows[0] ?? null);
+          if (conversation && conversation.issueId !== agentChatIssue.id) conversation = null;
+        }
+        if (!conversation && !agentChatIssue) {
           const [taskResource] = await taskTx.select({ executionDefaults: chatEndpointResources.executionDefaults })
             .from(chatEndpointResources).where(and(eq(chatEndpointResources.id, resource.id), eq(chatEndpointResources.endpointId, taskEndpoint.id)));
           const executionDefaults = resolveChatExecutionDefaults(
@@ -2517,6 +2823,12 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 .where(eq(issues.id, conversation.issueId))
                 .then((rows) => rows[0] ?? null);
         if (!issue) throw notFound("Bound task not found");
+        // Never write a person's words into another person's Agent Chat, or
+        // into a conversation with an agent other than this endpoint's.
+        if (issue.conversationAgentId && (issue.conversationUserId !== taskUserId ||
+            issue.conversationAgentId !== taskEndpoint.assignedAgentId)) {
+          throw conflict("Chat binding no longer matches this person's Agent Chat");
+        }
         const githubAgentRequiresLowTrust = taskEndpoint.provider === "github" && await githubAssignedAgentRequiresLowTrust(taskTx, taskEndpoint);
         if (!taskUserId || ((githubAutomatic || githubIssue) && !principalResolution.userId) || githubAgentRequiresLowTrust) {
           await applyChatTaskReviewContainment(taskTx, endpoint, issue);
@@ -2534,6 +2846,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
         }
         const body =
           githubInboundCommentText({ manual: githubManual, repository: resource.providerResourceId, thread: thread.id, sender: { id: principalResolution.principal.externalId, login: principalResolution.principal.handle }, message: message.text }) ||
+          voiceCommentText ||
           (message.attachments.length > 0
             ? taskEndpoint.provider === "microsoft-teams" &&
               !thread.isDM &&

@@ -51,6 +51,9 @@ export async function stopActiveConversationWork(
     principalId: string;
     beforeTimestamp?: Date;
     reason?: string;
+    /** Telegram: stop only the work of these earlier messages (selected by Telegram's own message order), never by
+     * delivery time, and leave runs to the caller (it stops its one selected run). */
+    onlySourceCommentIds?: readonly string[];
     lockCurrentPrincipalAuthorization: (
       tx: DbOrTransaction,
       endpoint: EndpointRow,
@@ -108,6 +111,51 @@ export async function stopActiveConversationWork(
       ))
     ) {
       return { authorized: false as const };
+    }
+
+    if (input.onlySourceCommentIds) {
+      // MER-3246: a turn accepted before the /stop but not yet running is a deferred receipt (no run). Stop it by its
+      // source message; the receipt shares its id with the inbound action that carries that message's comment.
+      const sources = new Set(input.onlySourceCommentIds);
+      if (sources.size === 0) {
+        return { authorized: true as const, activeRuns: [], cancelledWakeups: 0, cancelledInboundActions: 0 };
+      }
+      const actions = (await tx
+        .select({ id: chatActions.id, status: chatActions.status, payload: chatActions.payload })
+        .from(chatActions)
+        .where(and(
+          eq(chatActions.companyId, input.endpoint.companyId),
+          eq(chatActions.endpointId, input.endpoint.id),
+          eq(chatActions.conversationId, input.conversationId),
+          eq(chatActions.kind, "inbound_wakeup"),
+        )))
+        .filter((action) => sources.has(payloadString(action.payload, "commentId") ?? ""));
+      const expire = actions.filter((action) => ["preparing", "issued", "processing"].includes(action.status)).map((a) => a.id);
+      const expired = expire.length > 0
+        ? await tx.update(chatActions)
+            .set({ status: "expired", result: { code: "stopped_by_user", reason }, updatedAt: new Date() })
+            .where(inArray(chatActions.id, expire))
+            .returning({ id: chatActions.id })
+        : [];
+      const actionIds = new Set(actions.map((action) => action.id));
+      const wakeups = (await tx
+        .select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+        .from(agentWakeupRequests)
+        .where(and(
+          eq(agentWakeupRequests.companyId, input.endpoint.companyId),
+          eq(agentWakeupRequests.agentId, input.endpoint.assignedAgentId),
+          eq(sql<string>`${agentWakeupRequests.payload}->>'issueId'`, input.issueId),
+          inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
+        )))
+        .filter((row) => actionIds.has(row.id) || sources.has(payloadString(row.payload, "commentId") ?? ""))
+        .map((row) => row.id);
+      const cancelled = wakeups.length > 0
+        ? await tx.update(agentWakeupRequests)
+            .set({ status: "cancelled", error: reason, finishedAt: new Date(), updatedAt: new Date() })
+            .where(inArray(agentWakeupRequests.id, wakeups))
+            .returning({ id: agentWakeupRequests.id })
+        : [];
+      return { authorized: true as const, activeRuns: [], cancelledWakeups: cancelled.length, cancelledInboundActions: expired.length };
     }
 
     const laterDeliveries = await tx

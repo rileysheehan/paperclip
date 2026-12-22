@@ -6,6 +6,7 @@ import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, ch
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
+import { instanceSettingsService } from "./instance-settings.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -260,7 +261,20 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
     const updates: Awaited<ReturnType<typeof taskResult>>[] = [];
     const accepted: string[] = [];
     const reported: string[] = [];
-    for (const { delivery } of rows) {
+    // One reply reports results asked from ONE room (MER-2063 phase 3, Vasco's
+    // MER-2281 review): the run's own delivery sets the room; a result asked
+    // from another room stays pending for its own completion turn.
+    // `./issues.js` is loaded here, at use, never at module load (MER-3010): run-dispatch's postgres adapter imports
+    // this module while run-dispatch/index is still evaluating, and on 2026.1203 a static issues.js import here
+    // reaches execution-recovery-attempt before run-dispatch's re-exports exist (TDZ, the server never starts).
+    const roomOf = async (task: Issue) => {
+      if (!task.originRunId) return "";
+      const { chatPublicationRoomKey, resolveChatOriginPublicationBindings } = await import("./issues.js");
+      return chatPublicationRoomKey(await resolveChatOriginPublicationBindings(tx, run.companyId, issueId, task.originRunId));
+    };
+    const ordered = [...rows].sort((a, b) => Number(!initialIds.includes(a.delivery.id)) - Number(!initialIds.includes(b.delivery.id)));
+    let room: string | null = null;
+    for (const { delivery } of ordered) {
       const row = await loadAudience(tx, delivery.id);
       if (!row || !current(row)) {
         await tx.update(deliveries).set({ status: "superseded" }).where(eq(deliveries.id, delivery.id));
@@ -270,6 +284,9 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
         reported.push(delivery.id);
         continue;
       }
+      const taskRoom = await roomOf(row.task);
+      if (room === null) room = taskRoom;
+      else if (taskRoom !== room) continue;
       accepted.push(delivery.id); updates.push(await taskResult(tx, row.task));
       await tx.update(deliveries).set({ status: "queued", targetRunId: run.id }).where(eq(deliveries.id, delivery.id));
     }
