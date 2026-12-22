@@ -168,12 +168,19 @@ export function createChatPublicationQueue(db: Db, options: PublicationQueueOpti
                 chatPublications.conversationId,
               ),
               publicationPrecedes(earlierPublication, chatPublications),
-              inArray(earlierPublication.state, [
-                "pending",
-                "retry",
-                "streaming",
-                "delivery_unknown",
-              ]),
+              or(
+                inArray(earlierPublication.state, [
+                  "pending",
+                  "retry",
+                  "streaming",
+                ]),
+                // Mirrors the worker's head-of-line check: an unconfirmed
+                // transient placeholder must not hold the conversation.
+                and(
+                  eq(earlierPublication.state, "delivery_unknown"),
+                  sql`coalesce(${earlierPublication.payload}->>'progressState', '') not in ('queued', 'working')`,
+                ),
+              ),
             ),
           ),
       ),

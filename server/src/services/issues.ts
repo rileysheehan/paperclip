@@ -118,6 +118,8 @@ import {
   activityLog,
   chatActions,
   chatConversations,
+  chatCompletionDeliveries,
+  chatTaskHandoffs,
   chatDeliveries,
   chatEndpoints,
   chatMessageLinks,
@@ -260,6 +262,7 @@ import { recoverSettledNativeRunLog } from "./native-runtime/native-run-log-reco
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import {
+  CHAT_RUN_NOTICE_AUTHORIZATION_REASON,
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   isExternalChatPresentationContext,
   LEGACY_WITHHELD_RUN_COMMENT,
@@ -662,6 +665,11 @@ export type ChatPublicationBinding = {
   conversationId: string;
   endpointId: string;
 };
+
+/** A stable key for "the room(s) a reply publishes to" (MER-2063 phase 3). */
+export function chatPublicationRoomKey(bindings: ChatPublicationBinding[]): string {
+  return bindings.map((b) => `${b.endpointId}:${b.conversationId}`).sort().join("|");
+}
 
 async function resolvePublishedInteractionPromptBindings(
   dbOrTx: any,
@@ -1219,7 +1227,8 @@ export async function resolveChatOriginPublicationBindings(
             (select coalesce(jsonb_object_agg(entry.key, entry.value), '{}'::jsonb)
              from jsonb_each(${heartbeatRuns.contextSnapshot}) as entry
              where entry.key in ('issueId', 'taskId', 'wakeCommentIds', 'wakeCommentId',
-                                 'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId'))
+                                 'commentId', 'source', 'sourceRunId', 'interactionId', 'endpointId',
+                                 'wakeReason', 'chatCompletionDeliveryIds'))
           else ${heartbeatRuns.contextSnapshot} end`,
       })
       .from(heartbeatRuns)
@@ -1442,6 +1451,75 @@ export async function resolveChatOriginPublicationBindings(
       if (receipts.length !== requestIds.length) return [];
       originRunId = sourceRunId;
       continue;
+    }
+    if (contextSource === "issue.children_completed" || contextSource === "issue.blockers_resolved") {
+      // A chat turn that delegated work (a child or a blocker it created)
+      // owes the conversation that work's result. The durable edge is the
+      // delegated issue's own origin run: same agent, same chat task. Any
+      // other completion stays internal.
+      const delegatedIssueId = readStringFromRecord(
+        snapshot,
+        contextSource === "issue.children_completed" ? "completedChildIssueId" : "resolvedBlockerIssueId",
+      );
+      if (!delegatedIssueId || !isUuidLike(delegatedIssueId)) return [];
+      const [delegated] = await dbOrTx
+        .select({ originRunId: issues.originRunId, createdByAgentId: issues.createdByAgentId, status: issues.status })
+        .from(issues)
+        .where(and(eq(issues.id, delegatedIssueId), eq(issues.companyId, companyId)));
+      if (
+        !delegated?.originRunId ||
+        !isUuidLike(delegated.originRunId) ||
+        delegated.createdByAgentId !== lineageAgentId ||
+        delegated.status !== "done" ||
+        delegated.originRunId === originRunId
+      ) return [];
+      originRunId = delegated.originRunId;
+      continue;
+    }
+    if (readStringFromRecord(snapshot, "wakeReason") === "chat_task_completed") {
+      // Agent Chat's native completion turn (MER-2063 phase 3). The result of
+      // work handed off from a conversation returns to the room that asked for
+      // it: follow the completed task's own origin run, which the loop then
+      // requires to be this agent's turn on this same conversation. Work
+      // requested in Paperclip itself has no chat lineage and stays there.
+      const deliveryIds = Array.isArray(snapshot.chatCompletionDeliveryIds)
+        ? (snapshot.chatCompletionDeliveryIds as unknown[]).filter((id): id is string => typeof id === "string" && isUuidLike(id))
+        : [];
+      if (deliveryIds.length === 0) return [];
+      const delegated: Array<{ originRunId: string | null; status: string }> = await dbOrTx
+        .select({ originRunId: issues.originRunId, status: issues.status })
+        .from(chatCompletionDeliveries)
+        .innerJoin(chatTaskHandoffs, and(
+          eq(chatTaskHandoffs.taskId, chatCompletionDeliveries.taskId),
+          eq(chatTaskHandoffs.companyId, chatCompletionDeliveries.companyId),
+        ))
+        .innerJoin(issues, and(eq(issues.id, chatCompletionDeliveries.taskId), eq(issues.companyId, companyId)))
+        .where(and(
+          eq(chatCompletionDeliveries.companyId, companyId),
+          inArray(chatCompletionDeliveries.id, deliveryIds),
+          eq(chatTaskHandoffs.conversationId, issueId),
+          eq(chatTaskHandoffs.agentId, lineageAgentId!),
+        ))
+        .orderBy(asc(chatCompletionDeliveries.createdAt));
+      // Every result in this reply must come from the same room (Vasco's
+      // MER-2281 review): one task without proven lineage, or tasks asked from
+      // different rooms, keep the whole reply in Paperclip. Completion
+      // preparation batches only same-room results, so this is a backstop.
+      if (delegated.length === 0 || delegated.length !== deliveryIds.length) return [];
+      if (delegated.some((task) => task.status !== "done" || !task.originRunId || !isUuidLike(task.originRunId) ||
+        task.originRunId === originRunId)) return [];
+      const rooms = new Set<string>();
+      let first: ChatPublicationBinding[] = [];
+      for (const task of delegated) {
+        const [origin] = await dbOrTx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, task.originRunId!), eq(heartbeatRuns.companyId, companyId)));
+        if (origin?.agentId !== lineageAgentId) return [];
+        const bindings = await resolveChatOriginPublicationBindings(dbOrTx, companyId, issueId, task.originRunId);
+        rooms.add(chatPublicationRoomKey(bindings));
+        if (rooms.size === 1) first = bindings;
+      }
+      if (rooms.size !== 1) return [];
+      return first;
     }
     if (contextSource?.startsWith("chat:")) {
       contextSnapshot = snapshot;
@@ -1736,6 +1814,21 @@ function withAgentCommentAuthorizationMetadata(
  * Only comments produced through an explicit agent write surface are authored
  * for the external conversation and therefore eligible for auto-publication.
  */
+/** The run's recorded final answer (its presentation decision's comment) is an authorized chat presentation. */
+export async function runAnswerIsChatPresentation(dbOrTx: any, companyId: string, issueId: string, runId: string) {
+  const [run] = await dbOrTx.select({ resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
+  const decision = run?.resultJson && typeof run.resultJson === "object"
+    ? (run.resultJson as Record<string, any>).presentationDecision : null;
+  const answerId = decision && typeof decision.commentId === "string" ? decision.commentId : null;
+  if (!answerId) return false;
+  const [answer] = await dbOrTx.select({ metadata: issueComments.metadata }).from(issueComments).where(and(
+    eq(issueComments.id, answerId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    eq(issueComments.createdByRunId, runId), isNull(issueComments.deletedAt),
+  )).limit(1);
+  return answer?.metadata?.authorizationReason === CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON;
+}
+
 export function isExplicitExternalAgentComment(
   metadata: IssueCommentMetadata | null | undefined,
 ): boolean {
@@ -15215,8 +15308,14 @@ export function issueService(db: Db) {
               runId: createdByRunId,
             })
           : false;
+        // A post-answer notice inherits the recorded answer's publication authority.
+        const isRunNotice = metadata?.authorizationReason === CHAT_RUN_NOTICE_AUTHORIZATION_REASON;
         let bindings: ChatPublicationBinding[] = [];
-        if (!interactionOwnsProviderReply) {
+        if (isRunNotice) {
+          if (createdByRunId && await runAnswerIsChatPresentation(dbOrTx, issue.companyId, issueId, createdByRunId)) {
+            bindings = await resolveChatOriginPublicationBindings(dbOrTx, issue.companyId, issueId, createdByRunId);
+          }
+        } else if (!interactionOwnsProviderReply) {
           if (!chatFinalOwnsProviderReply) {
             bindings = await resolveChatOriginPublicationBindings(
               dbOrTx,
@@ -15302,6 +15401,8 @@ export function issueService(db: Db) {
                   classification: "external",
                   source: "agent_comment",
                   text: redactedBody,
+                  // MER-2787: the notice is shown and delivered, but it answers nothing, so it must not ring.
+                  ...(isRunNotice ? { silent: true } : {}),
                 }),
                 state: "pending",
                 createdAt: publicationCreatedAt,
