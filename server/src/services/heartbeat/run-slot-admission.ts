@@ -7,7 +7,8 @@ import {
   resolveExternalOverlapCheck,
   type ExternalAdmissionTransaction,
 } from "../../modules/external-agents/index.js";
-import { maxConcurrentRunsSql } from "./timer-policy.js";
+import { maxConcurrentConversationRunsSql, maxConcurrentRunsSql } from "./timer-policy.js";
+import { conversationLaneRunIds } from "./conversation-lane.js";
 
 export class AgentRunSlotsFull extends Error {
   constructor(readonly agentId: string, readonly running: number, readonly limit: number) {
@@ -34,18 +35,45 @@ function runningCountWhereSql(run: ClaimingRun) {
   );
 }
 
+/**
+ * Throws unless `run` has a free slot. MER-2063 conversation lane (opt-in; 0 keeps upstream's single pool and reads
+ * nothing more): a person's turn may run up to the combined ceiling `maxConcurrentRuns +
+ * maxConcurrentConversationRuns`; any other run sees the shared pool less the person's turns that sit in the lane. The
+ * same arithmetic as `allocateRunLanes` in the dispatcher.
+ */
+async function assertSlotFree(
+  tx: Pick<Db, "select">,
+  run: ClaimingRun,
+  facts: { count: number; limit: number; conversationLimit: number | null },
+) {
+  let { count, limit } = facts;
+  const lane = Math.max(0, Math.floor(Number(facts.conversationLimit ?? 0)));
+  if (lane > 0) {
+    const running = await tx
+      .select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns)
+      .where(runningCountWhereSql(run));
+    count = running.length;
+    const laneRuns = await conversationLaneRunIds(tx, run.companyId, [...running, run]);
+    if (laneRuns.has(run.id)) limit += lane;
+    else count -= Math.min(running.filter((row) => laneRuns.has(row.id)).length, lane);
+  }
+  if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+}
+
 export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun) {
   const [row] = await tx
     .select({
       limit: maxConcurrentRunsSql(),
+      conversationLimit: maxConcurrentConversationRunsSql(),
       count: sql<number>`(SELECT count(*)::int FROM ${heartbeatRuns} WHERE ${runningCountWhereSql(run)})`,
     })
     .from(agents)
     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
   if (!row) return;
-  const count = Number(row.count ?? 0);
-  const limit = Number(row.limit);
-  if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  await assertSlotFree(tx, run, {
+    count: Number(row.count ?? 0), limit: Number(row.limit), conversationLimit: row.conversationLimit,
+  });
 }
 
 export async function assertNoExternalOverlapAndRunSlotFree(
@@ -59,6 +87,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     hasClaimed: boolean;
     runningCount: number;
     agentLimit: number | null;
+    conversationLimit: number | null;
   }>(sql`
     SELECT
       ${externalOverlapSubqueriesSql(run.companyId, run.agentId)},
@@ -69,7 +98,11 @@ export async function assertNoExternalOverlapAndRunSlotFree(
       (
         SELECT ${maxConcurrentRunsSql()} FROM ${agents}
         WHERE ${agents.id} = ${run.agentId} AND ${agents.companyId} = ${run.companyId}
-      ) AS "agentLimit"
+      ) AS "agentLimit",
+      (
+        SELECT ${maxConcurrentConversationRunsSql()} FROM ${agents}
+        WHERE ${agents.id} = ${run.agentId} AND ${agents.companyId} = ${run.companyId}
+      ) AS "conversationLimit"
   `);
   const row = extractSingleSqlRow<{
     hasHold: boolean;
@@ -78,6 +111,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     hasClaimed: boolean;
     runningCount: number;
     agentLimit: number | null;
+    conversationLimit: number | null;
   }>(rows, "assertNoExternalOverlapAndRunSlotFree");
   await resolveExternalOverlapCheck(tx, run.companyId, run.agentId, {
     hasHold: Boolean(row.hasHold),
@@ -86,7 +120,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     hasClaimed: Boolean(row.hasClaimed),
   });
   if (row.agentLimit == null) return;
-  const count = Number(row.runningCount ?? 0);
-  const limit = Number(row.agentLimit);
-  if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
+  await assertSlotFree(tx as unknown as Pick<Db, "select">, run, {
+    count: Number(row.runningCount ?? 0), limit: Number(row.agentLimit), conversationLimit: row.conversationLimit,
+  });
 }
