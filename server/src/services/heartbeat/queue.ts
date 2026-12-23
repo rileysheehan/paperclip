@@ -27,7 +27,9 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
+import {
+  assignmentWakePayloadSql, handoffWakePayloadSql, isAssignmentWakePayload, isHandoffWakePayload, notifyDeferredExecutionWork,
+} from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
@@ -203,6 +205,7 @@ import { shouldUseIsolatedTaskDirectory } from "../isolated-task-directory.js";
 import { readTaskDirectoryRetention } from "../isolated-task-directory-retention.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { readContinuationAttempt } from "../recovery/index.js";
+import { ISSUE_REVIEW_PATH_LOST_WAKE_REASON } from "../recovery/review-path-recovery.js";
 import {
   AI_CONNECTION_POOL_WAIT_RETRY_REASON,
   PROVIDER_LIMIT_WAIT_RETRY_REASON,
@@ -2358,7 +2361,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           sql`${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
         ), sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
         sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
-        dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
+        dependencyResolvedWakePayloadSql, assignmentWakePayloadSql, handoffWakePayloadSql),
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
         scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
         sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
@@ -2371,7 +2374,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const releasedNativeSources = new Set<string>();
     for (const { wake } of strandedQueues) {
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
-        || wake.payload?.mutation === "annotation_reaction";
+        || isHandoffWakePayload(wake.payload) || wake.payload?.mutation === "annotation_reaction";
       if (!ownerWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
           !await readQueuedInteractionResponse(db, wake.companyId, String(wake.payload?.issueId), wake.payload)) continue;
       const [latest] = await db.select({
@@ -4179,24 +4182,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           let continuationWait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
           const deferBlockedExecution = async (
-            executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
+            executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">
+              & { runId?: string | null },
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
+            // The run this wake follows (the one its handoff stopped, or the one whose lost review path it
+            // recovers) still holds its process or environment lease for a moment. Save the wake until it lets go.
+            const followedRunId = readNonEmptyString(enrichedContextSnapshot.interruptedRunId)
+              ?? (reason === ISSUE_REVIEW_PATH_LOST_WAKE_REASON ? readNonEmptyString(enrichedContextSnapshot.sourceRunId) : null);
+            const handoffRunId = executionBlocker.cause === "execution_owner_active" && !executionBlocker.recoveryActionId
+              && executionBlocker.runId === followedRunId ? followedRunId : null;
             return recovery.defer({
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
               contextSnapshot: enrichedContextSnapshot,
+              handoffRunId,
               condition: { recoveryActionId: executionBlocker.recoveryActionId, ...continuationWait },
               nextAction: executionBlocker.nextAction,
               coalesce: coalesceExecutionWait,
               publications: issueActivityPublications,
               request: {
-                ...durableReceiptFields, agentId, source, triggerDetail, reason,
-                // Keep the wake's own context on the receipt (as upstream #14775 does for every request), so the
-                // lease re-admission can rebuild a review-stage handoff too: MER-244 sat 8 h 20 m because a
-                // payload-only stage receipt could not be rebuilt. (MER-2653: upstream's recovery.defer keeps the
-                // context only for comment/chat/interaction wakes; every other wait still records the payload alone.)
-                payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } },
+                ...durableReceiptFields, agentId, source, triggerDetail, reason, payload,
                 requestedByActorType: opts.requestedByActorType ?? null,
                 requestedByActorId: opts.requestedByActorId ?? null,
                 idempotencyKey: opts.idempotencyKey ?? null,
