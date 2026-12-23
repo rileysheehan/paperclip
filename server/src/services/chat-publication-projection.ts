@@ -17,6 +17,15 @@ const MAX_CARD_ACTIONS = 12;
 const MAX_TITLE_LENGTH = 160;
 const MAX_ACTION_LABEL_LENGTH = 80;
 
+/** An agent's whole answer when it has nothing to say. */
+export const NO_REPLY_TEXT = "[SILENT]";
+
+/** The agent chose not to answer: this publication must never reach the provider. */
+export function isNoReplyPublication(payload: SafeChatPublicationPayload): boolean {
+  return payload.text?.trim() === NO_REPLY_TEXT && !payload.card && !payload.interactionId &&
+    !payload.attachmentIds?.length && payload.progressState === undefined;
+}
+
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}$/;

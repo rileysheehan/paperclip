@@ -5,7 +5,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, asc, desc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, companySecretBindings, companySecrets, companies, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
+import { agentWakeupRequests, activityLog, authUsers, chatCompletionDeliveries, chatTaskHandoffs, chatActions, chatConversations, chatDeliveries, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, companySecretBindings, companySecrets, companies, companyMemberships, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, toolConnections } from "@paperclipai/db";
 import { chatChannelService, type ChatChannelServiceOptions } from "../../services/chat-channels.js";
 import type { ChatSdkRuntime } from "../../services/chat-sdk-runtime.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
@@ -20,7 +20,7 @@ import { heartbeatService } from "../../services/heartbeat.js";
 import { getExternalChannelBindingSummary } from "../../services/chat-channel-binding.js";
 import { issueThreadInteractionService } from "../../services/issue-thread-interactions.js";
 import { TELEGRAM_CALLBACK_DATA_LIMIT_BYTES, telegramChatSdkCallbackData } from "../../services/chat-interaction-publications.js";
-import { enqueueChatRunMilestones } from "../../services/chat-run-publications.js";
+import { enqueueChatRunMilestones, resolveChatRunPresentationAuthorizationReason } from "../../services/chat-run-publications.js";
 import { type TestDb, describeEmbeddedPostgres, FakeChatSdkRuntime, fakeSlackFetch, fakeTelegramFetch, makeThread, makeMessage, routesApp } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -2829,6 +2829,104 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       payload: { text: expect.stringMatching(/— done$/) },
       providerMessageId: "outbound-1",
     });
+    await service.shutdown();
+  });
+
+  it("sends nothing for a [SILENT] answer, takes back its working placeholder, and still sends the next answer", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, runtime, service } = await configuredTelegramEndpoint(fixture);
+    const chatId = "77118877";
+    const thread = makeThread({ channelId: chatId, id: `telegram:${chatId}`, isDM: true, name: "Telegram no reply" });
+    const turn = async (messageId: number, body: string) => {
+      await deliverMessage({
+        callbacks, endpointId: endpoint.id, provider: "telegram", thread: thread.thread, trigger: "direct_message",
+        message: makeMessage({ id: `${chatId}:${messageId}`, raw: { message_id: messageId }, text: `Message ${messageId}`, userId: chatId }),
+      });
+      const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId: fixture.companyId, agentId: fixture.assignedAgentId, status: "running",
+        contextSnapshot: await chatWakeContext({ endpointId: endpoint.id, issueId: conversation.issueId, provider: "telegram",
+          providerMessageId: `${chatId}:${messageId}` }),
+      });
+      await db.insert(chatPublications).values({
+        companyId: fixture.companyId, endpointId: endpoint.id, conversationId: conversation.id, issueId: conversation.issueId,
+        idempotencyKey: `run:${runId}:working:${endpoint.id}`, payload: { text: "Maya is working…", progressState: "working" }, state: "pending",
+      });
+      await service.processPendingPublications();
+      const comment = await addSelectedChatFinal({ agentId: fixture.assignedAgentId, body, companyId: fixture.companyId,
+        issueId: conversation.issueId, runId });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), updatedAt: new Date(),
+        resultJson: { presentationDecision: { commentId: comment.id, commentAction: "create" } } }).where(eq(heartbeatRuns.id, runId));
+      await enqueueChatRunMilestones(db);
+      await service.processPendingPublications();
+      const rows = await readChatPublicationsByEndpointId(endpoint.id);
+      return {
+        answer: rows.find((row) => row.commentId === comment.id),
+        fallback: rows.find((row) => row.idempotencyKey === `run:${runId}:completed:${endpoint.id}`),
+      };
+    };
+
+    const silent = await turn(941, " [SILENT]\n");
+    const provider = runtime.endpoints.get(endpoint.id)!;
+    expect(silent.answer).toMatchObject({ state: "cancelled", providerMessageId: null });
+    expect(silent.fallback).toBeUndefined();
+    expect(provider.posts.map((post) => post.text)).toEqual(["Maya is working…"]);
+    expect(provider.edits).toEqual([]);
+    expect(provider.deletions).toEqual([{ threadId: thread.thread.id, messageId: "outbound-1" }]);
+
+    // Only the bare word is silence; an answer that mentions it is an answer.
+    const spoken = await turn(942, "The word [SILENT] is never sent.");
+    expect(spoken.answer).toMatchObject({ state: "published" });
+    expect([...provider.posts, ...provider.edits].map((sent) => sent.text)).toContain("The word [SILENT] is never sent.");
+    expect(provider.deletions).toHaveLength(1);
+    await service.shutdown();
+  });
+
+  it("a finished task's [SILENT] turn sends nothing and is not woken again; an ordinary one is sent", async () => {
+    const fixture = await seedCompany();
+    const { callbacks, endpoint, runtime, service } = await configuredTelegramEndpoint(fixture);
+    const chatId = "77118866";
+    const thread = makeThread({ channelId: chatId, id: `telegram:${chatId}`, isDM: true, name: "Telegram finished task" });
+    await deliverMessage({
+      callbacks, endpointId: endpoint.id, provider: "telegram", thread: thread.thread, trigger: "direct_message",
+      message: makeMessage({ id: `${chatId}:951`, raw: { message_id: 951 }, text: "Please do this", userId: chatId }),
+    });
+    const [conversation] = await readChatConversationsByEndpointId(endpoint.id);
+    const agentId = fixture.assignedAgentId, companyId = fixture.companyId, chatIssueId = conversation.issueId;
+    const [askedIn] = await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "succeeded", finishedAt: new Date(),
+      contextSnapshot: await chatWakeContext({ endpointId: endpoint.id, issueId: chatIssueId, provider: "telegram", providerMessageId: `${chatId}:951` }),
+    }).returning();
+    await db.update(issues).set({ conversationAgentId: agentId, conversationUserId: "user-1", conversationState: "active" }).where(eq(issues.id, chatIssueId));
+    const finished = async (body: string) => {
+      const [task] = await db.insert(issues).values({ companyId, title: "Handed-off work", status: "done", completedAt: new Date(),
+        createdByAgentId: agentId, assigneeAgentId: agentId, originRunId: askedIn!.id }).returning();
+      await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId, conversationId: chatIssueId, agentId, sessionGeneration: 0 });
+      const runId = randomUUID(), deliveryId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", contextSnapshot: { issueId: chatIssueId,
+        wakeReason: "chat_task_completed", wakeSource: "automation", conversationSessionGeneration: 0, chatCompletionDeliveryIds: [deliveryId] } });
+      await db.insert(chatCompletionDeliveries).values({ id: deliveryId, companyId, taskId: task!.id, statusVersion: task!.statusVersion,
+        status: "queued", targetRunId: runId });
+      const authorizationReason = await resolveChatRunPresentationAuthorizationReason(db, { companyId, issueId: chatIssueId, runId });
+      expect(authorizationReason).toBe("allow_chat_run_presentation");
+      const comment = await issueService(db).addComment(chatIssueId, body, { agentId, runId },
+        { authorType: "agent", authorizationReason, completionReply: true });
+      await service.processPendingPublications();
+      const [delivery] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.id, deliveryId));
+      const answer = (await readChatPublicationsByEndpointId(endpoint.id)).find((row) => row.commentId === comment.id);
+      return { answer, delivery };
+    };
+
+    const silent = await finished("[SILENT]");
+    expect(silent.answer).toMatchObject({ state: "cancelled", providerMessageId: null });
+    expect(silent.delivery).toMatchObject({ status: "delivered" });
+    expect(runtime.endpoints.get(endpoint.id)?.posts ?? []).toEqual([]);
+
+    const ordinary = await finished("The work you asked for is finished.");
+    expect(ordinary.answer).toMatchObject({ state: "published" });
+    expect(ordinary.delivery).toMatchObject({ status: "delivered" });
+    expect(runtime.endpoints.get(endpoint.id)!.posts.map((post) => post.text)).toEqual(["The work you asked for is finished."]);
     await service.shutdown();
   });
 

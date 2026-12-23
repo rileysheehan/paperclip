@@ -67,6 +67,7 @@ export class FakeEndpointRuntime {
     messageId: string;
     emoji: string;
   }> = [];
+  readonly deletions: Array<{ threadId: string; messageId: string }> = [];
   readonly reactionErrors: Error[] = [];
   readonly removedReactions: Array<{
     threadId: string;
@@ -292,6 +293,9 @@ export class FakeEndpointRuntime {
             messageId,
             emoji,
           });
+        },
+        deleteMessage: async (deletedThreadId: string, messageId: string) => {
+          this.deletions.push({ threadId: deletedThreadId, messageId });
         },
         editMessage: async (
           editedThreadId: string,

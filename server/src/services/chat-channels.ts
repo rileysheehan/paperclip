@@ -4166,7 +4166,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     runIdFromMilestonePublication, runtime, runtimeFor, runtimeGeneration, CAPABILITIES,
     voiceStore,
   });
-  const { postSafePublication } = publicationTransport;
+  const { postSafePublication, retireProgressPlaceholder } = publicationTransport;
   const { claimPublicationTransportAuthorization } = createChatPublicationAuthorization(db, {
     authorizeInboundWakePublication, authorizeRetainedChatSourcePublication, fetchImpl,
     githubCurrentOmissionPreparedText, hasCommittedTaskControlCompletion, lockCurrentPrincipalAuthorization,
@@ -4186,7 +4186,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     closeProgressToReplace, commitTaskControlCompletion, currentTaskControlPayload, endpointRecord,
     ensureDurablePublicationTransport, finalizePublicationFailure, hasCommittedTaskControlCompletion,
     hasTelegramStopSubscription, inboundWakePublicationToReplace, interactionPromptPublicationToReplace,
-    interactionResolutionPublicationToReplace, nonDirectDestinationAllowed, postSafePublication,
+    interactionResolutionPublicationToReplace, nonDirectDestinationAllowed, postSafePublication, retireProgressPlaceholder,
     processReceiptReaction, progressSupersededByFastResponse, recordSlackFileUploadReceipt, redactError,
     reserveTelegramPublicationDraft, runOwnershipMilestoneSupersessionReason, runProgressSupersededByPublishedInteraction,
     runPublicationToReplace, runtimeContextForRecord, scheduleMessageProcessing, settleGitHubAutomaticPublication,

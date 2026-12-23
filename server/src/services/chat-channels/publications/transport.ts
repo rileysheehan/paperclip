@@ -195,6 +195,23 @@ function safeCardForPublication(
       .then((rows) => rows.length > 0);
   }
 
+  /** Best effort, and only once nothing more will be posted for this turn: failing to
+   * remove the placeholder leaves a stale "…is working…" bubble, never a missing or
+   * duplicated answer. */
+  async function retireProgressPlaceholder(
+    input: Pick<PublicationTransportInput, "endpoint"> & {
+      conversation: Pick<PublicationTransportInput["conversation"], "externalThreadId">; providerMessageId: string;
+    },
+  ) {
+    try {
+      const endpointRuntime = await runtimeFor(input.endpoint);
+      const thread = endpointRuntime.thread(input.conversation.externalThreadId);
+      await thread.adapter.deleteMessage(thread.id, input.providerMessageId);
+    } catch {
+      // Ignore: see above.
+    }
+  }
+
   async function postSafePublication(input: PublicationTransportInput) {
     // MER-2787: a silent publication (a turn's post-answer notice) reaches Telegram without a notification sound.
     const sent = await withSilentTelegramDelivery(
@@ -202,16 +219,7 @@ function safeCardForPublication(
       () => postSafePublicationOnce(input),
     );
     if (input.retireProviderMessageId && sent && typeof sent === "object" && "id" in sent) {
-      // Best effort and after delivery only: the new message already carries
-      // the content, so failing to remove the placeholder leaves a stale
-      // "…is working…" bubble, never a missing or duplicated answer.
-      try {
-        const endpointRuntime = await runtimeFor(input.endpoint);
-        const thread = endpointRuntime.thread(input.conversation.externalThreadId);
-        await thread.adapter.deleteMessage(thread.id, input.retireProviderMessageId);
-      } catch {
-        // Ignore: see above.
-      }
+      await retireProgressPlaceholder({ ...input, providerMessageId: input.retireProviderMessageId });
     }
     return sent;
   }
@@ -475,5 +483,5 @@ function safeCardForPublication(
         : await thread.post({ markdown: text }),
     );
   }
-  return { postSafePublication, recordExactOutboundPublicationLink };
+  return { postSafePublication, recordExactOutboundPublicationLink, retireProgressPlaceholder };
 }

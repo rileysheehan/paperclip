@@ -91,6 +91,7 @@ import {
 
 import { publicationTransportOrderKey } from "./order.js";
 import { isExplicitOperatorPublication } from "./policy.js";
+import { isNoReplyPublication } from "../../chat-publication-projection.js";
 import { chatConversationColumnsWithoutGuidance } from "../conversation-columns.js";
 import type { EndpointRecord } from "../runtime-types.js";
 import type { createChatPublicationAuthorization } from "./authorization.js";
@@ -112,6 +113,7 @@ type PublicationWorkerOptions = Pick<ReturnType<typeof createChatPublicationRepl
   hasTelegramStopSubscription: ReturnType<typeof createTelegramMaintenance>["hasTelegramStopSubscription"];
   nonDirectDestinationAllowed: (endpoint: EndpointRow, resource: typeof chatEndpointResources.$inferSelect | null | undefined) => boolean;
   postSafePublication: ReturnType<typeof createChatPublicationTransport>["postSafePublication"];
+  retireProgressPlaceholder: ReturnType<typeof createChatPublicationTransport>["retireProgressPlaceholder"];
   processReceiptReaction: ReturnType<typeof createReceiptReactions>["processReceiptReaction"];
   recordSlackFileUploadReceipt: ReturnType<typeof createSlackFileReceipts>["recordSlackFileUploadReceipt"];
   redactError: (error: unknown) => string;
@@ -139,7 +141,7 @@ export function telegramRingAfterMs(env: NodeJS.ProcessEnv = process.env): numbe
 }
 
 export function createChatPublicationWorker(db: Db, options: PublicationWorkerOptions) {
-  const { CAPABILITIES, authorizeRetainedChatSourcePublication, claimPublicationTransportAuthorization, closeProgressToReplace, commitTaskControlCompletion, currentTaskControlPayload, endpointRecord, ensureDurablePublicationTransport, finalizePublicationFailure, hasCommittedTaskControlCompletion, hasTelegramStopSubscription, inboundWakePublicationToReplace, interactionPromptPublicationToReplace, interactionResolutionPublicationToReplace, nonDirectDestinationAllowed, postSafePublication, processReceiptReaction, progressSupersededByFastResponse, recordSlackFileUploadReceipt, redactError, reserveTelegramPublicationDraft, runOwnershipMilestoneSupersessionReason, runProgressSupersededByPublishedInteraction, runPublicationToReplace, runtimeContextForRecord, scheduleMessageProcessing, settleGitHubAutomaticPublication, stageSlackFilePublicationSuccess, taskStatusPublicationToReplace, tryProcessTeamsFilePublication, withCredentialMutationLease, receiptReactionCompletionRunId } = options;
+  const { CAPABILITIES, authorizeRetainedChatSourcePublication, claimPublicationTransportAuthorization, closeProgressToReplace, commitTaskControlCompletion, currentTaskControlPayload, endpointRecord, ensureDurablePublicationTransport, finalizePublicationFailure, hasCommittedTaskControlCompletion, hasTelegramStopSubscription, inboundWakePublicationToReplace, interactionPromptPublicationToReplace, interactionResolutionPublicationToReplace, nonDirectDestinationAllowed, postSafePublication, retireProgressPlaceholder, processReceiptReaction, progressSupersededByFastResponse, recordSlackFileUploadReceipt, redactError, reserveTelegramPublicationDraft, runOwnershipMilestoneSupersessionReason, runProgressSupersededByPublishedInteraction, runPublicationToReplace, runtimeContextForRecord, scheduleMessageProcessing, settleGitHubAutomaticPublication, stageSlackFilePublicationSuccess, taskStatusPublicationToReplace, tryProcessTeamsFilePublication, withCredentialMutationLease, receiptReactionCompletionRunId } = options;
 
 
   async function stageTerminalReceiptReactionRemovals(
@@ -768,6 +770,24 @@ export function createChatPublicationWorker(db: Db, options: PublicationWorkerOp
                     payload,
                   )))
                 : null;
+              // The agent answered that it has nothing to say: post nothing and
+              // take back this turn's own "…is working…" placeholder. The
+              // cancelled row still marks the run as answered, so the generic
+              // "finished without a reply" milestone stays quiet too.
+              if (isNoReplyPublication(payload)) {
+                await credentialLease.assertOwned();
+                if (placeholderTarget)
+                  await retireProgressPlaceholder({ endpoint: recordForLease.endpoint, conversation, providerMessageId: placeholderTarget });
+                await db.transaction(async (tx) => {
+                  await credentialLease.assertOwned(tx);
+                  await notifyChatPublicationWork(tx, publication);
+                  await tx.update(chatPublications)
+                    .set({ state: "cancelled", nextAttemptAt: null, redactedError: "The agent had nothing to say", updatedAt: new Date() })
+                    .where(and(eq(chatPublications.id, publication.id), eq(chatPublications.state, "streaming"),
+                      eq(chatPublications.attempts, publication.attempts + 1)));
+                });
+                return;
+              }
               // Telegram never notifies for an edit. When a slow turn's answer
               // or ask would silently overwrite its "…is working…" placeholder,
               // post it as a new message (which rings) and retire the
