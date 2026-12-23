@@ -624,6 +624,7 @@ type PaperclipWakeComment = {
   authorType: string | null;
   authorId: string | null;
   readByEarlierTurn: boolean;
+  replyingTo: string | null;
 };
 
 type PaperclipWakePlanReviewAuthor = {
@@ -1052,7 +1053,24 @@ function normalizePaperclipWakeComment(
     authorType: asString(author.type, "").trim() || null,
     authorId: asString(author.id, "").trim() || null,
     readByEarlierTurn: asBoolean(comment.readByEarlierTurn, false),
+    replyingTo: wakeCommentReplyContext(comment.metadata),
   };
+}
+
+/** The chat message this comment replies to, from the row the chat channel recorded on it. */
+function wakeCommentReplyContext(metadata: unknown): string | null {
+  const sections = parseObject(metadata).sections;
+  for (const section of Array.isArray(sections) ? sections : []) {
+    const rows = parseObject(section).rows;
+    for (const entry of Array.isArray(rows) ? rows : []) {
+      const row = parseObject(entry);
+      const label = asString(row.label, "");
+      const value = asString(row.value, "");
+      if (/^Replying to (your|their own) message$/.test(label) && value)
+        return `[${label}: ${JSON.stringify(value)}]`;
+    }
+  }
+  return null;
 }
 
 function normalizePaperclipWakePlanReviewAuthor(
@@ -3428,6 +3446,7 @@ function renderPaperclipWakePromptBody(
         : (comment.authorType ?? "unknown");
       lines.push(
         `${index + 1}. comment ${comment.id ?? "unknown"} at ${comment.createdAt ?? "unknown"} by ${authorLabel}`,
+        ...(comment.replyingTo ? [comment.replyingTo] : []),
         comment.body,
       );
       if (comment.bodyTruncated) {
@@ -3445,6 +3464,7 @@ function renderPaperclipWakePromptBody(
     : continuation?.messages ?? []);
   const comments = normalized.comments
     .filter((comment) => {
+      if (comment.replyingTo) return true;
       if (!continuation || continuation.issueId !== normalized.issue?.id) return true;
       const message = continuationMessages.find(
         (candidate) => candidate.id === comment.id && !candidate.deleted,

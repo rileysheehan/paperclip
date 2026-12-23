@@ -9,6 +9,7 @@ import {
 import {
   telegramMessageSequence,
   telegramMessageSentAt,
+  telegramReplyMetadata,
 } from "../telegram/messages.js";
 import {
   slackMessageMentionedBot,
@@ -292,6 +293,9 @@ export function createInboundEnvelope(db: Db, options: InboundEnvelopeOptions) {
           ? { sourceProviderMessageId: (message.raw as { githubSourceMessageId: string }).githubSourceMessageId } : {}),
         ...(endpoint.provider === "imessage-photon"
           ? { photonReply: photonReplyReference(message.raw) }
+          : {}),
+        ...(endpoint.provider === "telegram"
+          ? { telegramReply: telegramReplyMetadata(message.raw)[0] }
           : {}),
         providerMessageSequence:
           endpoint.provider === "telegram"
