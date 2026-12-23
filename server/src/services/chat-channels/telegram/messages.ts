@@ -19,6 +19,48 @@ type TelegramLifecycleEvent = {
   threadId: string;
 };
 
+const MAX_REPLY_QUOTE = 1_000;
+
+/**
+ * The earlier message a Telegram message replies to, as comment metadata the
+ * agent's wake prompt shows. The part the person selected wins over the whole text.
+ */
+export function telegramReplyMetadata(raw: unknown) {
+  const record = (value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  const message = record(raw);
+  // A message rebuilt from its saved delivery carries the row, not the provider's raw reply.
+  const saved = record(message?.telegramReply);
+  if (typeof saved?.label === "string" && typeof saved.value === "string") {
+    return [{ type: "key_value" as const, label: saved.label, value: saved.value }];
+  }
+  const reply = record(message?.reply_to_message);
+  if (!reply) return [];
+  const text = [
+    record(message?.quote)?.text,
+    reply.text,
+    reply.caption,
+    normalizeTelegramRichMessage(reply)?.text,
+  ].find(
+    (value): value is string => typeof value === "string" && value.trim() !== "",
+  )?.trim();
+  return [
+    {
+      type: "key_value" as const,
+      label: record(reply.from)?.is_bot === true
+        ? "Replying to your message"
+        : "Replying to their own message",
+      value: !text
+        ? "(a message without text)"
+        : text.length > MAX_REPLY_QUOTE
+          ? `${text.slice(0, MAX_REPLY_QUOTE - 1).trimEnd()}…`
+          : text,
+    },
+  ];
+}
+
 function telegramLifecycleActor(message: {
   from?: unknown;
   sender_chat?: unknown;

@@ -433,6 +433,7 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
         }>;
         attachmentLimitOmissions?: unknown;
         photonReply?: { guid?: unknown; part?: unknown };
+        telegramReply?: unknown;
       };
       conversation?: { providerUrl?: unknown };
     };
@@ -527,6 +528,8 @@ export function createChatConversationDeliveryQueue(db: Db, options: Conversatio
               replyTargetGuid: normalized.message.photonReply.guid,
               threadOriginatorPart: normalized.message.photonReply.part,
             }
+          : endpointRuntime.provider === "telegram" && normalized.message?.telegramReply
+            ? { telegramReply: normalized.message.telegramReply }
           : endpointRuntime.provider === "github" && typeof normalized.message?.sourceProviderMessageId === "string"
             ? { githubSourceMessageId: normalized.message.sourceProviderMessageId } : {},
       author: {

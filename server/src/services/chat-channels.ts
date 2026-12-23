@@ -147,7 +147,7 @@ import {
   MAX_INBOUND_TEXT,
   stableExternalPrincipalId,
 } from "./chat-channels/message-lifecycle.js";
-import { telegramIgnoresInboundMessage } from "./chat-channels/telegram/messages.js";
+import { telegramIgnoresInboundMessage, telegramReplyMetadata } from "./chat-channels/telegram/messages.js";
 
 import {
   teamsWebhookLifecycleEventFromPayload, teamsRootMentionCanEnableSetupDestination, teamsOrphanFollowUp, teamsAttachmentReferenceText,
@@ -2889,6 +2889,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   title: `${PROVIDER_LABELS[endpoint.provider]} sender`,
                   rows: [
                     ...(endpoint.provider === "imessage-photon" ? photonReplyMetadata(message.raw) : []),
+                    ...(endpoint.provider === "telegram" ? telegramReplyMetadata(message.raw) : []),
                     {
                       type: "key_value",
                       label: "Name",
