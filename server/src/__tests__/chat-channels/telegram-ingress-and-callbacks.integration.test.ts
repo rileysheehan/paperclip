@@ -1628,7 +1628,7 @@ describeEmbeddedPostgres("chat channels: telegram ingress and callbacks", () => 
       isDM: true,
       name: "Telegram ordered delivery",
     });
-    const providerSecond = new Date("2026-09-05T19:15:20.000Z");
+    const providerSecond = new Date(Math.floor(Date.now() / 1_000) * 1_000);
     // Only the raw provider date supplies retained Telegram chronology.
     const later = makeMessage({
       id: "telegram:77117711:102",
