@@ -3459,6 +3459,12 @@ function renderPaperclipWakePromptBody(
       comments.filter(({ comment }) => comment.id !== sourceCommentId),
     );
   } else {
+    if (normalized.externalChatProvider && comments.length > 1) {
+      lines.push(
+        "",
+        "The person sent these messages one after another before you could answer. Read them all first: a later one can correct, add to or withdraw an earlier one, so answer what they want after the last one and never the version they corrected. Answer every separate question, together in one reply, and say each thing once.",
+      );
+    }
     appendComments("New comments in order:", comments);
   }
 

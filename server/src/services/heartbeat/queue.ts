@@ -16,6 +16,8 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import {
   allocateRunLanes,
+  CONVERSATION_BATCH_RECHECK_MS,
+  conversationMessageArriving,
   conversationLaneRunIds,
   hasFreeRunSlot,
   returnRunSlot,
@@ -3927,6 +3929,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             continuesChain: true, triedRunIds: new Set([...triedRunIds, ...triedThisPass]) });
           break;
         }
+        // The person's next message is already here: let it join this turn instead of waiting behind it.
+        if (candidate.invocationSource === "assignment" && await conversationMessageArriving(db, candidate)) {
+          setTimeout(() => {
+            startNextQueuedRunForAgent(agentId).catch((err) => logger.warn({ err, agentId },
+              "held conversation turn could not be dispatched; the next recovery pass retries it"));
+          }, CONVERSATION_BATCH_RECHECK_MS).unref();
+          continue;
+        }
         // MER-2063: a person's turn uses its lane first, then the shared pool; board work only the shared pool.
         const lane = takeRunSlot(lanes, laneRunIds.has(candidate.id));
         if (!lane) continue; // board work while only the conversation lane is free
@@ -6393,7 +6403,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 contextSnapshot: activeExecutionRun.contextSnapshot,
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
-              allowRunCoalescing: isConversation(issue) ? false : opts.allowRunCoalescing,
+              allowRunCoalescing: opts.allowRunCoalescing,
+              conversation: isConversation(issue),
               durableReceipt: receiptRequest
                 ? {
                     id: receiptRequest.id,

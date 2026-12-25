@@ -3131,6 +3131,25 @@ describe("renderPaperclipWakePrompt", () => {
     expect(render("Reply to message")).not.toContain("Here is the");
   });
 
+  it("asks for one reply when several chat messages waited together, the last word winning", () => {
+    const render = (bodies: string[], resumedSession: boolean) => renderPaperclipWakePrompt({
+      reason: "External chat message received", externalChatProvider: "telegram", checkedOutByHarness: true,
+      issue: { id: "issue-1", identifier: "PAP-1", title: "Chat", status: "in_progress" },
+      commentIds: bodies.map((_, index) => `comment-${index}`), latestCommentId: `comment-${bodies.length - 1}`,
+      commentWindow: { requestedCount: bodies.length, includedCount: bodies.length, missingCount: 0 },
+      comments: bodies.map((body, index) => ({ id: `comment-${index}`, body, author: { type: "user", id: "board-user-1" },
+        createdAt: `2026-06-01T12:0${index}:00.000Z` })),
+      fallbackFetchNeeded: false,
+    }, { resumedSession });
+    const rule = "never the version they corrected";
+    for (const resumed of [true, false]) {
+      const prompt = render(["What is the gab?", "*gap"], resumed);
+      expect(prompt).toContain(rule);
+      expect(prompt.indexOf(rule)).toBeLessThan(prompt.indexOf("What is the gab?"));
+      expect(render(["What is the gap?"], resumed)).not.toContain(rule);
+    }
+  });
+
   it("keeps the earlier-read warning when the continuation context carries the comment", () => {
     const body = "Change the headline to Launch sooner.";
     const prompt = renderPaperclipWakePrompt({

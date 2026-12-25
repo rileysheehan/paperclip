@@ -346,6 +346,10 @@ const INGRESS_REORDER_WINDOW_MS: Partial<Record<ChatProvider, number>> = {
   // non-sliding window without serializing separate chats.
   telegram: 750,
 };
+// Telegram keeps messages it could not deliver and sends them one by one, up to a second apart, once the server answers
+// again. A late message waits a little longer so everything held for that chat is taken in as one batch.
+const HELD_MESSAGE_LAG_MS = 30_000;
+const HELD_MESSAGE_WINDOW_MS = 5_000;
 type ResourceRow = typeof chatEndpointResources.$inferSelect;
 
 function runtimeGeneration(setup: ChatEndpointSetupState): number {
@@ -1711,7 +1715,9 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       attachments: nativeInboundAttachments as unknown as Parameters<typeof transcribeInboundVoice>[0]["attachments"],
     });
     const voiceCommentText = voiceResult ? inboundVoiceCommentText(voiceResult) : null;
-    const reorderWindow = INGRESS_REORDER_WINDOW_MS[endpoint.provider];
+    const heldByProvider = endpoint.provider === "telegram" && providerSentAt !== null &&
+      Date.now() - providerSentAt.getTime() > HELD_MESSAGE_LAG_MS;
+    const reorderWindow = heldByProvider ? HELD_MESSAGE_WINDOW_MS : INGRESS_REORDER_WINDOW_MS[endpoint.provider];
     const scheduledAt =
       ingressOnly && reorderWindow
         ? (scheduledConversationDrains.get(

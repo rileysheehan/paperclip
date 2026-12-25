@@ -21,6 +21,7 @@ import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-auth
 import type { createInboundAttachments } from "../inbound-attachments.js";
 import type { IssueAssignmentWakeupDeps } from "../../issue-assignment-wakeup.js";
 import { isConversation } from "../../agent-conversations.js";
+import { queuedCommentIdsFromWakePayload } from "../../../lib/queued-comment-context.js";
 
 /**
  * An Agent Chat conversation keeps ONE agent session whichever room a turn
@@ -579,7 +580,9 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       requestedByActorType: request.requestedByActorType, requestedByActorId: request.requestedByActorId,
       wakeCommentId: request.commentId, chatConversationId: context.conversation.id,
       ...githubAdmission?.options,
-      ...(riders.length ? { wakeCommentIds: batch.map(entry => String(entry.action.payload.commentId)) } : {}),
+      // A saved wake can already hold later messages that joined it.
+      wakeCommentIds: [...new Set(batch.flatMap(entry =>
+        [...queuedCommentIdsFromWakePayload(entry.receipt.payload), String(entry.action.payload.commentId)]))],
       attachmentOmissionReasons: action.payload.attachmentOmissionReasons as Record<string, number> | undefined,
       durableChatRequest: request, rethrowOnError: true });
   });

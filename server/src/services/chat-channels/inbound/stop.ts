@@ -9,6 +9,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
 export type StopActiveConversationWorkHeartbeat = {
@@ -138,8 +139,8 @@ export async function stopActiveConversationWork(
             .returning({ id: chatActions.id })
         : [];
       const actionIds = new Set(actions.map((action) => action.id));
-      const wakeups = (await tx
-        .select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+      const matched = (await tx
+        .select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status, payload: agentWakeupRequests.payload })
         .from(agentWakeupRequests)
         .where(and(
           eq(agentWakeupRequests.companyId, input.endpoint.companyId),
@@ -147,15 +148,24 @@ export async function stopActiveConversationWork(
           eq(sql<string>`${agentWakeupRequests.payload}->>'issueId'`, input.issueId),
           inArray(agentWakeupRequests.status, ["queued", "claimed", "deferred_issue_execution"]),
         )))
-        .filter((row) => actionIds.has(row.id) || sources.has(payloadString(row.payload, "commentId") ?? ""))
-        .map((row) => row.id);
+        .filter((row) => actionIds.has(row.id) || sources.has(payloadString(row.payload, "commentId") ?? ""));
+      // Waiting messages share one receipt. A message sent after this /stop stays in it.
+      const kept = new Map(matched.flatMap((row) => {
+        const later = row.status === "deferred_issue_execution"
+          ? queuedCommentIdsFromWakePayload(row.payload).filter((id) => !sources.has(id)) : [];
+        return later.length > 0 ? [[row.id, withQueuedCommentIdsInWakePayload(row.payload, later)] as const] : [];
+      }));
+      for (const [id, payload] of kept) {
+        await tx.update(agentWakeupRequests).set({ payload, updatedAt: new Date() }).where(eq(agentWakeupRequests.id, id));
+      }
+      const wakeups = matched.map((row) => row.id).filter((id) => !kept.has(id));
       const cancelled = wakeups.length > 0
         ? await tx.update(agentWakeupRequests)
             .set({ status: "cancelled", error: reason, finishedAt: new Date(), updatedAt: new Date() })
             .where(inArray(agentWakeupRequests.id, wakeups))
             .returning({ id: agentWakeupRequests.id })
         : [];
-      return { authorized: true as const, activeRuns: [], cancelledWakeups: cancelled.length, cancelledInboundActions: expired.length };
+      return { authorized: true as const, activeRuns: [], cancelledWakeups: cancelled.length + kept.size, cancelledInboundActions: expired.length };
     }
 
     const laterDeliveries = await tx

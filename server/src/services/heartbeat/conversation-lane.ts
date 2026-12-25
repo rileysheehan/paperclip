@@ -11,8 +11,8 @@
  * work never uses the lane; a person's turn uses its lane first, then any free shared slot. The agent never runs more
  * than `maxConcurrentRuns + maxConcurrentConversationRuns` at once, including while runs drain after a limit is lowered.
  */
-import { issueComments, issues, type Db } from "@paperclipai/db";
-import { and, eq, inArray } from "drizzle-orm";
+import { chatConversations, chatDeliveries, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { parseObject } from "../../adapters/utils.js";
 import { isConversation } from "../agent-conversations.js";
 
@@ -155,4 +155,33 @@ export async function conversationLaneRunIds(
     if (isConversationLaneRun(run.contextSnapshot, issue, authors)) laneRuns.add(run.id);
   }
   return laneRuns;
+}
+
+export const CONVERSATION_BATCH_RECHECK_MS = 1_000;
+/** A message that cannot be taken in (a stuck download, a provider retry) never holds the turn longer than this. */
+const CONVERSATION_BATCH_HOLD_LIMIT_MS = 15_000;
+
+/**
+ * True while a direct message for the same Agent Chat conversation is received but not yet admitted. Messages sent in
+ * a burst, or held by the provider while this server was unreachable, are taken in one after another within a second
+ * or two. A turn that started on the first one would answer it alone and leave the rest to a second reply.
+ */
+export async function conversationMessageArriving(
+  db: Pick<Db, "select">,
+  run: { id: string; companyId: string; createdAt: Date },
+): Promise<boolean> {
+  if (Date.now() - run.createdAt.getTime() > CONVERSATION_BATCH_HOLD_LIMIT_MS) return false;
+  const rows = await db.select({ id: chatDeliveries.id }).from(heartbeatRuns)
+    .innerJoin(chatConversations, and(eq(chatConversations.companyId, heartbeatRuns.companyId),
+      sql`${chatConversations.id}::text = ${heartbeatRuns.contextSnapshot}->>'chatConversationId'`))
+    .innerJoin(issues, and(eq(issues.id, chatConversations.issueId), eq(issues.companyId, heartbeatRuns.companyId),
+      isNotNull(issues.conversationAgentId)))
+    .innerJoin(chatDeliveries, and(eq(chatDeliveries.companyId, heartbeatRuns.companyId),
+      eq(chatDeliveries.endpointId, chatConversations.endpointId),
+      eq(chatDeliveries.eventKind, "direct_message"),
+      inArray(chatDeliveries.state, ["received", "retry", "processing"]),
+      sql`${chatDeliveries.normalizedEvent}->'conversation'->>'externalThreadId' = ${chatConversations.externalThreadId}`))
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)))
+    .limit(1);
+  return rows.length > 0;
 }

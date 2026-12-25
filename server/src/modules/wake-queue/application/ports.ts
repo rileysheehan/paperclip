@@ -421,9 +421,24 @@ export interface WakeAdmissionReader {
       issueId: string;
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
+      /** Agent Chat: match only saved messages of the same room with no `/new` waiting at or after them. */
+      conversation?: boolean;
       durableActor?: { type: string | null; id: string | null };
     },
   ): Promise<ExistingDeferredWake | null>;
+  /**
+   * What a new Agent Chat message may join. `/new` takes effect at its place in the queue, so it is always its own
+   * turn and a message never joins a batch on the other side of one.
+   */
+  readConversationBatch(
+    input: {
+      companyId: string;
+      issueId: string;
+      commentId: string | null;
+      chatConversationId: string | null;
+      activeRunContext: unknown;
+    },
+  ): Promise<{ joinsSavedWake: boolean; joinsActiveRun: boolean }>;
 }
 
 /** The transaction-scoped write operations that admit a wake behind an active issue execution. */
