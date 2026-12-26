@@ -1,6 +1,6 @@
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, like, sql } from "drizzle-orm";
 import { beforeAll, expect, it, onTestFinished, vi } from "vitest";
-import { agents, agentWakeupRequests, chatActions, chatEndpoints, chatExternalPrincipals, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatActions, chatEndpointLeases, chatEndpoints, chatExternalPrincipals, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { extractWakeCommentIds, heartbeatService } from "../../services/heartbeat.js";
 import { stopActiveConversationWork } from "../../services/chat-channels/inbound/stop.js";
 import { issueService } from "../../services/issues.js";
@@ -44,9 +44,17 @@ describeEmbeddedPostgres("messages waiting in one Agent Chat conversation", () =
         message: makeMessage({ id: `${chatId}:${messageId}`, text, userId: chatId,
           raw: { message_id: messageId, date: Math.floor(sentAt / 1_000), chat: { id: Number(chatId), type: "private" } } }) });
     };
-    // With deferred webhooks a message is taken in after its request returned.
-    const accepted = () => vi.waitFor(async () => expect((await h.readChatDeliveriesByEndpointId(endpoint.id)).map((row) => row.state))
-      .toEqual(Array.from({ length: messageId - 100 }, () => "processed")), { timeout: 10_000 });
+    // With deferred webhooks a message is taken in after its request returned. The intake that took it keeps its lease a
+    // little longer, and would take in the next message at once, under the settings it started with.
+    const accepted = async () => {
+      await vi.waitFor(async () => {
+        expect((await h.readChatDeliveriesByEndpointId(endpoint.id)).map((row) => row.state))
+          .toEqual(Array.from({ length: messageId - 100 }, () => "processed"));
+        expect(await db.select({ id: chatEndpointLeases.id }).from(chatEndpointLeases)
+          .where(and(eq(chatEndpointLeases.endpointId, endpoint.id), like(chatEndpointLeases.leaseKey, "inbound:%")))).toEqual([]);
+      }, { timeout: 10_000 });
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    };
     await send("hello");
     await accepted();
     const [principal] = await db.select().from(chatExternalPrincipals).where(eq(chatExternalPrincipals.externalId, chatId));
@@ -98,12 +106,14 @@ describeEmbeddedPostgres("messages waiting in one Agent Chat conversation", () =
     release();
     await t.settled(2);
     expect(t.turns).toEqual([[await t.idOf("first question")], batch]);
-    // Every message keeps its own receipt, bound to the turn that answered it.
-    const receipts = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
-      .innerJoin(chatActions, eq(chatActions.id, agentWakeupRequests.id))
-      .where(and(eq(agentWakeupRequests.companyId, t.companyId), sql`${chatActions.payload}->>'commentId' = any(${sql.param(batch)}::text[])`));
-    expect(receipts).toHaveLength(3);
-    expect(receipts.every((row) => ["completed", "coalesced"].includes(row.status))).toBe(true);
+    // Every message keeps its own receipt, and it closes with the turn that answered it.
+    await vi.waitFor(async () => {
+      const receipts = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests)
+        .innerJoin(chatActions, eq(chatActions.id, agentWakeupRequests.id))
+        .where(and(eq(agentWakeupRequests.companyId, t.companyId), sql`${chatActions.payload}->>'commentId' = any(${sql.param(batch)}::text[])`));
+      expect(receipts).toHaveLength(3);
+      expect(receipts.filter((row) => !["completed", "coalesced"].includes(row.status))).toEqual([]);
+    }, { timeout: 5_000 });
   }, 60_000);
 
   it("keeps /new at its place: messages before and after it stay apart", async () => {
