@@ -285,7 +285,9 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     if (agentConnection && membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Dot agent connections require an operator role.", 403);
     if ((input.allowWrites || input.allowConfiguration) && membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Viewer access is read-only.", 403);
     const scopes = request.scopes.filter(s => (s !== "paperclip:write" || input.allowWrites)
-      && (s !== "paperclip:configure" || input.allowConfiguration === true));
+      // The consent page has one "write" box and sends allowConfiguration with it, so a person who agrees to task writes
+      // would also hand over agents, instructions, projects and skills. Those stay on the board.
+      && s !== "paperclip:configure");
     const grantId=randomUUID();
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpRevocationIndex, grantId);

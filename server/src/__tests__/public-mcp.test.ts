@@ -126,6 +126,8 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
     const code = new URL(consent.redirectUrl).searchParams.get("code")!;
     const exchange = { grant_type: "authorization_code", client_id: client.client_id, redirect_uri: redirectUri, resource: config.resource, code, code_verifier: verifier };
     const tokens = await oauth.token(exchange);
+    // Consent never grants configuration; the tests of those operations put it on the grant themselves.
+    if (configure) await db.update(mcpOauthGrants).set({ scopes: ["paperclip:read", "paperclip:write", "paperclip:configure", "offline_access"] }).where(eq(mcpOauthGrants.userId, userId));
     return { actor, company: company!, membership: membership!, client, tokens, exchange };
   }
 
@@ -673,6 +675,20 @@ describe.skipIf(!support.supported)("public MCP OAuth and tool boundary", () => 
       const created = await db.select().from(issues).where(eq(issues.companyId, f.company.id));
       expect(created.map((issue) => issue.title).sort()).toEqual(["Review the contract", "Triage this request", "Write the report"]);
     } finally { wake.mockRestore(); }
+  });
+
+  it("never grants configuration, even when the consent page sends it with the write box", async () => {
+    const f = await fixture();
+    const url = await oauth.authorize({ client_id: f.client.client_id, redirect_uri: redirectUri, resource: config.resource, scope: "paperclip:read paperclip:write paperclip:configure offline_access", state: "state", response_type: "code", code_challenge: challenge, code_challenge_method: "S256" });
+    const consent = await oauth.consent(url.split("/").at(-1)!, f.actor, { decision: "approve", companyId: f.company.id, allowWrites: true, allowConfiguration: true });
+    const tokens = await oauth.token({ ...f.exchange, code: new URL(consent.redirectUrl).searchParams.get("code")! });
+    expect(tokens.scope).toBe("paperclip:read paperclip:write offline_access");
+    const dispatch = vi.fn().mockResolvedValue({ id: randomUUID(), title: "New title" });
+    const execute = createPublicMcpExecutor(db, oauth, dispatch);
+    await expect(execute(tokens.access_token, "paperclip_update_agent", { companyId: f.company.id, agentId: randomUUID(), requestId: randomUUID(), changes: { title: "Writer" } })).rejects.toThrow("paperclip:configure");
+    expect(dispatch).not.toHaveBeenCalled();
+    await execute(tokens.access_token, "paperclip_update_task", { companyId: f.company.id, taskId: randomUUID(), requestId: randomUUID(), changes: { title: "New title" } });
+    expect(dispatch).toHaveBeenCalledTimes(1);
   });
 
   it("requires fresh explicit configuration consent and never upscopes old grants", async () => {
